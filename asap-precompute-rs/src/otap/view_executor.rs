@@ -32,7 +32,8 @@
 //! carrying the view's identity, the series' attributes and the window. A
 //! sample of a window its group has closed is late, and a value a view's
 //! sketch refuses (NaN, ±Inf, a DDSketch magnitude outside its range) is
-//! rejected: both are dropped and counted ([`ViewExecutor::dropped`]). A run
+//! rejected: both are dropped and counted per view, as is every sample a
+//! view takes ([`ViewExecutor::counts`]). A run
 //! that fails anyway loses that window only ([`Closed::failures`]).
 //!
 //! Runs execute on one single-threaded [`LocalPool`], driven to a stall after
@@ -90,15 +91,20 @@ pub struct ViewExecutor {
     /// The views, by source metric name.
     metrics: HashMap<String, SourceMetric, ahash::RandomState>,
     pool: LocalPool,
-    dropped: DroppedSamples,
+    /// Per view, in [`PlannerViews::views`] order.
+    counts: Vec<ViewCounts>,
 }
 
-/// Samples a run group dropped, once per group dropping them.
+/// What one view did with the samples of its metric so far. The views of a
+/// run group share its windows, so a sample late or rejected for one is
+/// late or rejected for each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DroppedSamples {
-    /// Of a window the group had closed.
+pub struct ViewCounts {
+    /// Taken into one of the view's open windows.
+    pub folded: u64,
+    /// Of a window the view's run group had closed: dropped.
     pub late: u64,
-    /// A value one of the group's sketches refuses.
+    /// A value one of the run group's sketches refuses: dropped.
     pub rejected: u64,
 }
 
@@ -162,6 +168,8 @@ struct RunGroup {
 
 /// What a view's states are emitted as, and the values its sketch takes.
 struct GroupView {
+    /// Its position in [`PlannerViews::views`].
+    index: usize,
     identity: Arc<ViewIdentity>,
     output_metric_name: String,
     sketch: SketchAlgorithm,
@@ -243,7 +251,7 @@ impl ViewExecutor {
         let roots: Vec<u64> = views.views.iter().map(|v| v.identity.node_id).collect();
         let compiled = compile(&views.dag, &[], &roots)?;
         let mut metrics: HashMap<String, SourceMetric, ahash::RandomState> = HashMap::default();
-        for view in &views.views {
+        for (index, view) in views.views.iter().enumerate() {
             let metric = metrics
                 .entry(view.source_metric.clone())
                 .or_insert_with(|| SourceMetric {
@@ -254,12 +262,12 @@ impl ViewExecutor {
                     key: String::new(),
                     codes: Vec::new(),
                 });
-            let index = match metric
+            let group = match metric
                 .groups
                 .iter()
                 .position(|g| g.width_ms == view.tumbling_window_width_ms)
             {
-                Some(index) => index,
+                Some(group) => group,
                 None => {
                     metric
                         .groups
@@ -267,13 +275,13 @@ impl ViewExecutor {
                     metric.groups.len() - 1
                 }
             };
-            metric.groups[index].add(view, &views.dag, &compiled)?;
+            metric.groups[group].add(index, view, &views.dag, &compiled)?;
         }
         Ok(Self {
             compiled,
             metrics,
             pool: LocalPool::new(),
-            dropped: DroppedSamples::default(),
+            counts: vec![ViewCounts::default(); views.views.len()],
         })
     }
 
@@ -293,12 +301,19 @@ impl ViewExecutor {
         for group in 0..metric.groups.len() {
             let run_group = &mut metric.groups[group];
             if !run_group.takes(value) {
-                self.dropped.rejected += 1;
+                for view in &run_group.views {
+                    self.counts[view.index].rejected += 1;
+                }
                 continue;
             }
             if !run_group.admit(obs.timestamp_ms) {
-                self.dropped.late += 1;
+                for view in &run_group.views {
+                    self.counts[view.index].late += 1;
+                }
                 continue;
+            }
+            for view in &run_group.views {
+                self.counts[view.index].folded += 1;
             }
             let end = window_end_ms(obs.timestamp_ms, run_group.width_ms);
             let id = *id.get_or_insert_with(|| metric.intern(obs));
@@ -347,9 +362,10 @@ impl ViewExecutor {
         closed
     }
 
-    /// The samples dropped so far.
-    pub fn dropped(&self) -> DroppedSamples {
-        self.dropped
+    /// What each view did with its samples so far, in
+    /// [`PlannerViews::views`] order.
+    pub fn counts(&self) -> &[ViewCounts] {
+        &self.counts
     }
 
     /// Sends every group's taken rows to their runs.
@@ -501,6 +517,7 @@ impl RunGroup {
     /// read once).
     fn add(
         &mut self,
+        index: usize,
         view: &CollectorView,
         dag: &PhysicalASAPDAG,
         compiled: &CompiledPhysicalDAG,
@@ -534,6 +551,7 @@ impl RunGroup {
         .map_err(|e| Error::Invalid(format!("node {}: {e}", view.identity.node_id)))?;
         self.roots.push(view.identity.node_id);
         self.views.push(GroupView {
+            index,
             identity: Arc::clone(&view.identity),
             output_metric_name: view.output_metric_name.clone(),
             sketch: view.sketch,
@@ -1215,7 +1233,7 @@ mod tests {
     fn late_samples_are_dropped_and_counted() {
         let views = super::super::planner_views::parse(Q01).unwrap();
         let mut executor = ViewExecutor::new(&views).unwrap();
-        let late = |executor: &ViewExecutor| executor.dropped().late;
+        let late = |executor: &ViewExecutor| executor.counts()[0].late;
         for (ts, value) in [(T - 1_000, 1.0), (T - 4_000, 2.0), (T, 3.0)] {
             executor.observe(&sample(0, ts, value));
         }
@@ -1244,7 +1262,14 @@ mod tests {
         executor.observe(&sample(0, T + 13_000, 9.0));
         assert_eq!(late(&executor), 3);
         assert!(states(executor.flush()).is_empty());
-        assert_eq!(executor.dropped().rejected, 0);
+        assert_eq!(
+            executor.counts(),
+            [ViewCounts {
+                folded: 6,
+                late: 3,
+                rejected: 0
+            }]
+        );
     }
 
     /// A value the view's DDSketch refuses (NaN, ±Inf, a nonzero magnitude
@@ -1266,11 +1291,12 @@ mod tests {
         }
         built.extend(states(executor.drain()));
         assert_eq!(
-            executor.dropped(),
-            DroppedSamples {
+            executor.counts(),
+            [ViewCounts {
+                folded: samples.len() as u64,
                 late: 0,
                 rejected: 3
-            }
+            }]
         );
         assert_eq!(bytes_of(&built, 1), executor_build(Q01, 1, &samples));
     }
@@ -1324,7 +1350,7 @@ mod tests {
         executor.observe(&hash);
         assert!(states(executor.flush()).is_empty());
         assert!(states(executor.drain()).is_empty());
-        assert_eq!(executor.dropped(), DroppedSamples::default());
+        assert_eq!(executor.counts(), [ViewCounts::default()]);
     }
 
     /// q01 with three more views of `data`: node 2, KLL k = 200 in 5 s

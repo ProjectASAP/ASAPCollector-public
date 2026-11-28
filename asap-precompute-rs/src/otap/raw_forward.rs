@@ -7,7 +7,8 @@
 //! does not read, passes with its context (a message that drops nothing is
 //! forwarded as received; one that drops some is copied without them, on
 //! the OTLP bytes). A message left with no metric is acknowledged instead of
-//! forwarded, and one that is not well-formed OTLP is refused (nack).
+//! forwarded, and one that is not well-formed OTLP is refused (nack). It
+//! counts the metrics it drops (`processor.raw_forward`, `metrics.dropped`).
 //!
 //! ```yaml
 //! raw_forward:
@@ -24,7 +25,7 @@ use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::config::ProcessorConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
-use otel_arrow_dfe_engine::control::{AckMsg, NackMsg};
+use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
 use otel_arrow_dfe_engine::error::Error;
 use otel_arrow_dfe_engine::local::processor as local;
 use otel_arrow_dfe_engine::message::Message;
@@ -44,6 +45,9 @@ use otel_arrow_dfe_pdata::views::otlp::bytes::decode::{
     read_fixed32, read_fixed64, read_len_delim, read_varint,
 };
 use otel_arrow_dfe_pdata::{OtapPayload, TryIntoWithOptions};
+use otel_arrow_dfe_telemetry::instrument::Counter;
+use otel_arrow_dfe_telemetry::metrics::MetricSet;
+use otel_arrow_dfe_telemetry_macros::metric_set;
 use serde::Deserialize;
 
 use super::planner_views::{load, PlannerViews};
@@ -75,15 +79,16 @@ pub enum Filtered {
 }
 
 /// Drops from one message every metric `views` marks `backend_reads_raw:
-/// false`, and the scopes and resources left empty. A message of another
-/// signal, or one that drops nothing, is forwarded as received.
+/// false`, and the scopes and resources left empty, and returns how many
+/// metrics it dropped. A message of another signal, or one that drops
+/// nothing, is forwarded as received.
 ///
 /// It works on the OTLP bytes without decoding them: the bytes of every
 /// kept field are copied as received, and only the messages holding a
 /// dropped metric get a new length.
-pub fn filter(pdata: OtapPdata, views: &PlannerViews) -> Filtered {
+pub fn filter(pdata: OtapPdata, views: &PlannerViews) -> (Filtered, usize) {
     if !views.backend_reads_raw.values().any(|reads| !reads) {
-        return Filtered::Forward(pdata);
+        return (Filtered::Forward(pdata), 0);
     }
     // Arrow batches and OTLP bytes are reference-counted: a cheap copy to
     // forward or refuse as received.
@@ -92,27 +97,34 @@ pub fn filter(pdata: OtapPdata, views: &PlannerViews) -> Filtered {
     let bytes: OtlpProtoBytes = match payload.try_into_with_default() {
         Ok(bytes) => bytes,
         Err(e) => {
-            return Filtered::Refused {
-                reason: format!("to OTLP: {e}"),
-                pdata: received,
-            }
+            let reason = format!("to OTLP: {e}");
+            return (
+                Filtered::Refused {
+                    reason,
+                    pdata: received,
+                },
+                0,
+            );
         }
     };
     let OtlpProtoBytes::ExportMetricsRequest(bytes) = bytes else {
-        return Filtered::Forward(received);
+        return (Filtered::Forward(received), 0);
     };
     let mut kept = Vec::with_capacity(bytes.len());
     match copy_request(&bytes, views, &mut kept) {
-        Err(reason) => Filtered::Refused {
-            reason,
-            pdata: received,
-        },
-        Ok(Copied { dropped: 0, .. }) => Filtered::Forward(received),
-        Ok(Copied { kept: 0, .. }) => Filtered::Consumed(received),
-        Ok(_) => {
+        Err(reason) => (
+            Filtered::Refused {
+                reason,
+                pdata: received,
+            },
+            0,
+        ),
+        Ok(Copied { dropped: 0, .. }) => (Filtered::Forward(received), 0),
+        Ok(Copied { dropped, kept: 0 }) => (Filtered::Consumed(received), dropped),
+        Ok(Copied { dropped, .. }) => {
             let payload =
                 OtapPayload::from(OtlpProtoBytes::new_from_bytes(SignalType::Metrics, kept));
-            Filtered::Forward(OtapPdata::new(context, payload))
+            (Filtered::Forward(OtapPdata::new(context, payload)), dropped)
         }
     }
 }
@@ -254,8 +266,18 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
+/// What the raw forward dropped.
+#[metric_set(name = "processor.raw_forward")]
+#[derive(Debug, Default, Clone)]
+struct RawForwardMetrics {
+    /// Metrics dropped because only collector views read them.
+    #[metric(name = "metrics.dropped", unit = "{metric}")]
+    metrics_dropped: Counter<u64>,
+}
+
 struct RawForward {
     views: PlannerViews,
+    metrics: MetricSet<RawForwardMetrics>,
 }
 
 #[async_trait(?Send)]
@@ -265,10 +287,19 @@ impl local::Processor<OtapPdata> for RawForward {
         msg: Message<OtapPdata>,
         effects: &mut local::EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
-        let Message::PData(pdata) = msg else {
-            return Ok(());
+        let pdata = match msg {
+            Message::PData(pdata) => pdata,
+            Message::Control(NodeControlMsg::CollectTelemetry {
+                mut metrics_reporter,
+            }) => {
+                _ = metrics_reporter.report(&mut self.metrics);
+                return Ok(());
+            }
+            Message::Control(_) => return Ok(()),
         };
-        match filter(pdata, &self.views) {
+        let (filtered, dropped) = filter(pdata, &self.views);
+        self.metrics.metrics_dropped.add(dropped as u64);
+        match filtered {
             Filtered::Forward(pdata) => effects.send_message_with_source_node(pdata).await?,
             Filtered::Consumed(pdata) => effects.notify_ack(AckMsg::new(pdata)).await?,
             Filtered::Refused { reason, pdata } => {
@@ -285,7 +316,7 @@ impl local::Processor<OtapPdata> for RawForward {
 #[distributed_slice(OTAP_PROCESSOR_FACTORIES)]
 static RAW_FORWARD: ProcessorFactory<OtapPdata> = ProcessorFactory {
     name: RAW_FORWARD_URN,
-    create: |_: PipelineContext,
+    create: |pipeline_ctx: PipelineContext,
              node: NodeId,
              node_config: Arc<NodeUserConfig>,
              processor_config: &ProcessorConfig,
@@ -302,7 +333,10 @@ static RAW_FORWARD: ProcessorFactory<OtapPdata> = ProcessorFactory {
             }
         })?;
         Ok(ProcessorWrapper::local(
-            RawForward { views },
+            RawForward {
+                views,
+                metrics: pipeline_ctx.register_metrics::<RawForwardMetrics>(),
+            },
             node,
             node_config,
             processor_config,
@@ -376,7 +410,7 @@ mod tests {
     /// forward drops `data`; a metric the plan does not read passes.
     #[test]
     fn drops_only_metrics_the_backend_does_not_read_raw() {
-        let Filtered::Forward(out) = filter(pdata(&["data", "other"]), &views()) else {
+        let (Filtered::Forward(out), 1) = filter(pdata(&["data", "other"]), &views()) else {
             panic!("other is forwarded");
         };
         assert_eq!(names(out), ["other"]);
@@ -387,7 +421,7 @@ mod tests {
     fn a_message_left_empty_is_consumed() {
         assert!(matches!(
             filter(pdata(&["data"]), &views()),
-            Filtered::Consumed(_)
+            (Filtered::Consumed(_), 1)
         ));
     }
 
@@ -396,7 +430,7 @@ mod tests {
     fn metrics_the_backend_reads_raw_pass() {
         let mut views = views();
         views.backend_reads_raw.insert("data".into(), true);
-        let Filtered::Forward(out) = filter(pdata(&["data"]), &views) else {
+        let (Filtered::Forward(out), 0) = filter(pdata(&["data"]), &views) else {
             panic!("forwarded");
         };
         assert_eq!(names(out), ["data"]);
@@ -484,7 +518,7 @@ mod tests {
         let received = OtapPdata::new_todo_context(OtapPayload::from(
             OtlpProtoBytes::new_from_bytes(SignalType::Metrics, otlp_bytes(mixed())),
         ));
-        let Filtered::Forward(out) = filter(received, &views) else {
+        let (Filtered::Forward(out), 3) = filter(received, &views) else {
             panic!("forwarded");
         };
         let (_, payload) = out.into_parts();
@@ -500,7 +534,57 @@ mod tests {
         ));
         assert!(matches!(
             filter(received, &views()),
-            Filtered::Refused { .. }
+            (Filtered::Refused { .. }, 0)
         ));
+    }
+
+    /// The processor reports the metrics it dropped: one of `data, other`,
+    /// one of `data`, none of `other`.
+    #[test]
+    fn reports_metrics_dropped() {
+        use otel_arrow_dfe_engine::context::ControllerContext;
+        use otel_arrow_dfe_engine::testing::processor::TestRuntime;
+        use otel_arrow_dfe_engine::testing::test_node;
+
+        let runtime = TestRuntime::new();
+        let registry = runtime.metrics_registry();
+        let pipeline_ctx = ControllerContext::new(registry.clone()).pipeline_context_with(
+            "grp".into(),
+            "pipeline".into(),
+            0,
+            1,
+            0,
+        );
+        let processor = ProcessorWrapper::local(
+            RawForward {
+                views: views(),
+                metrics: pipeline_ctx.register_metrics::<RawForwardMetrics>(),
+            },
+            test_node(runtime.config().name.clone()),
+            Arc::new(NodeUserConfig::new_processor_config(RAW_FORWARD_URN)),
+            runtime.config(),
+        );
+        let reporter = runtime.metrics_reporter();
+        runtime
+            .set_processor(processor)
+            .run_test(move |mut ctx| async move {
+                for names in [&["data", "other"][..], &["data"], &["other"]] {
+                    ctx.process(Message::PData(pdata(names))).await.unwrap();
+                }
+                assert_eq!(ctx.drain_pdata().await.len(), 2, "two forwarded");
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter: reporter,
+                }))
+                .await
+                .unwrap();
+            })
+            // Gives the collection loop time to take the report.
+            .validate(|_| async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await
+            });
+        assert_eq!(
+            super::super::collector_views::tests::counters(&registry, "processor.raw_forward"),
+            [((String::new(), "metrics.dropped".to_string()), 2)].into()
+        );
     }
 }

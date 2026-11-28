@@ -14,6 +14,11 @@
 //! `asap_sketches` closes its tumbling windows; shutdown closes every open
 //! window.
 //!
+//! Per view (registration attribute `view`, its output metric) it reports
+//! the counters of metric set `processor.collector_views`: samples folded
+//! into the view's windows, samples dropped late (their window had closed)
+//! and rejected (a value the sketch refuses), and states emitted.
+//!
 //! ```yaml
 //! collector_views:
 //!   type: urn:asap:processor:collector_views
@@ -39,12 +44,15 @@ use otel_arrow_dfe_engine::MessageSourceLocalEffectHandlerExtension as _;
 use otel_arrow_dfe_engine::{ConsumerEffectHandlerExtension, ProcessorFactory};
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_otap::OTAP_PROCESSOR_FACTORIES;
+use otel_arrow_dfe_telemetry::instrument::Counter;
+use otel_arrow_dfe_telemetry::metrics::MetricSet;
+use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
 use serde::Deserialize;
 
 use super::codec::{decode_each, encode_envelopes_to_pdata};
 use super::planner_views::load;
 use super::processor::tumbling_idle_close_now_ms;
-use super::view_executor::{Closed, ViewExecutor};
+use super::view_executor::{Closed, ViewCounts, ViewExecutor};
 
 /// Registered URN.
 pub const COLLECTOR_VIEWS_URN: &str = "urn:asap:processor:collector_views";
@@ -60,10 +68,45 @@ pub struct CollectorViewsConfig {
 /// The idle timer's period: a second, or the narrowest window if narrower.
 const MAX_TIMER_PERIOD: Duration = Duration::from_secs(1);
 
+/// The view a metric set counts for: its output metric, e.g.
+/// `data.asap_view.1`.
+#[attribute_set(item, registration)]
+#[derive(Debug, Clone)]
+struct ViewAttributes {
+    view: String,
+}
+
+/// What the processor did with one view's samples and states.
+#[metric_set(
+    name = "processor.collector_views",
+    registration_attributes = ViewAttributes
+)]
+#[derive(Debug, Default, Clone)]
+struct ViewMetrics {
+    /// Samples taken into the view's open windows.
+    #[metric(name = "samples.folded", unit = "{sample}")]
+    samples_folded: Counter<u64>,
+    /// Samples dropped because their window had closed.
+    #[metric(name = "samples.late", unit = "{sample}")]
+    samples_late: Counter<u64>,
+    /// Samples dropped because a sketch of the view's run group refuses the
+    /// value (NaN, ±Inf, a DDSketch magnitude outside its range).
+    #[metric(name = "samples.rejected", unit = "{sample}")]
+    samples_rejected: Counter<u64>,
+    /// States sent downstream.
+    #[metric(name = "states.emitted", unit = "{state}")]
+    states_emitted: Counter<u64>,
+}
+
 struct CollectorViews {
     executor: ViewExecutor,
     timer_period: Duration,
     timer_started: bool,
+    /// Per view, in `collector-views.json` order: its node id, its metrics,
+    /// and the executor's counts as last reported.
+    node_ids: Vec<u64>,
+    metrics: Vec<MetricSet<ViewMetrics>>,
+    reported: Vec<ViewCounts>,
 }
 
 impl CollectorViews {
@@ -84,7 +127,15 @@ impl CollectorViews {
             return Ok(());
         }
         match encode_envelopes_to_pdata(&closed.states) {
-            Ok(pdata) => effects.send_message_with_source_node(pdata).await?,
+            Ok(pdata) => {
+                effects.send_message_with_source_node(pdata).await?;
+                for state in &closed.states {
+                    let view = state.view.as_ref().map(|v| v.node_id);
+                    if let Some(i) = self.node_ids.iter().position(|&id| Some(id) == view) {
+                        self.metrics[i].states_emitted.inc();
+                    }
+                }
+            }
             Err(error) => {
                 effects
                     .info(&format!("collector_views: dropping windows: {error}"))
@@ -112,21 +163,10 @@ impl local::Processor<OtapPdata> for CollectorViews {
         match msg {
             Message::PData(pdata) => {
                 effects.notify_ack(AckMsg::new(pdata.clone())).await?;
-                let before = self.executor.dropped();
                 let executor = &mut self.executor;
                 if let Err(error) = decode_each(pdata, |obs| executor.observe(obs)) {
                     effects
                         .info(&format!("collector_views: dropping input: {error}"))
-                        .await;
-                }
-                let after = self.executor.dropped();
-                let (late, rejected) = (after.late - before.late, after.rejected - before.rejected);
-                if late + rejected > 0 {
-                    effects
-                        .info(&format!(
-                            "collector_views: dropped {late} sample(s) of closed windows, \
-                             {rejected} value(s) a view's sketch refuses"
-                        ))
                         .await;
                 }
                 let closed = self.executor.flush();
@@ -140,14 +180,32 @@ impl local::Processor<OtapPdata> for CollectorViews {
                 let closed = self.executor.drain();
                 self.emit(closed, effects).await
             }
+            Message::Control(NodeControlMsg::CollectTelemetry {
+                mut metrics_reporter,
+            }) => {
+                let counts = self.executor.counts();
+                for ((metrics, now), last) in
+                    self.metrics.iter_mut().zip(counts).zip(&mut self.reported)
+                {
+                    metrics.samples_folded.add(now.folded - last.folded);
+                    metrics.samples_late.add(now.late - last.late);
+                    metrics.samples_rejected.add(now.rejected - last.rejected);
+                    *last = *now;
+                    _ = metrics_reporter.report(metrics);
+                }
+                Ok(())
+            }
             Message::Control(_) => Ok(()),
         }
     }
 }
 
 /// Loads and compiles the configured file, refusing one the collector
-/// cannot execute.
-fn create(node_config: &NodeUserConfig) -> Result<CollectorViews, String> {
+/// cannot execute, and registers each view's metrics.
+fn create(
+    pipeline_ctx: &PipelineContext,
+    node_config: &NodeUserConfig,
+) -> Result<CollectorViews, String> {
     let config: CollectorViewsConfig =
         serde_json::from_value(node_config.config.clone()).map_err(|e| e.to_string())?;
     let views = load(&config.planner_views).map_err(|e| e.to_string())?;
@@ -158,10 +216,25 @@ fn create(node_config: &NodeUserConfig) -> Result<CollectorViews, String> {
         .min()
         .unwrap_or(MAX_TIMER_PERIOD);
     let executor = ViewExecutor::new(&views).map_err(|e| format!("planner_views: {e}"))?;
+    let metrics = views
+        .views
+        .iter()
+        .map(|view| {
+            ViewMetrics::register(
+                pipeline_ctx,
+                &ViewAttributes {
+                    view: view.output_metric_name.clone(),
+                },
+            )
+        })
+        .collect();
     Ok(CollectorViews {
         executor,
         timer_period: narrowest.min(MAX_TIMER_PERIOD),
         timer_started: false,
+        node_ids: views.views.iter().map(|v| v.identity.node_id).collect(),
+        metrics,
+        reported: vec![ViewCounts::default(); views.views.len()],
     })
 }
 
@@ -169,12 +242,12 @@ fn create(node_config: &NodeUserConfig) -> Result<CollectorViews, String> {
 #[distributed_slice(OTAP_PROCESSOR_FACTORIES)]
 static COLLECTOR_VIEWS: ProcessorFactory<OtapPdata> = ProcessorFactory {
     name: COLLECTOR_VIEWS_URN,
-    create: |_: PipelineContext,
+    create: |pipeline_ctx: PipelineContext,
              node: NodeId,
              node_config: Arc<NodeUserConfig>,
              processor_config: &ProcessorConfig,
              _: &otel_arrow_dfe_engine::capability::registry::Capabilities| {
-        let processor = create(&node_config).map_err(|error| {
+        let processor = create(&pipeline_ctx, &node_config).map_err(|error| {
             otel_arrow_dfe_config::error::Error::InvalidUserConfig {
                 error: format!("collector_views: {error}"),
             }
@@ -189,3 +262,146 @@ static COLLECTOR_VIEWS: ProcessorFactory<OtapPdata> = ProcessorFactory {
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config: otel_arrow_dfe_config::validation::validate_typed_config::<CollectorViewsConfig>,
 };
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use otel_arrow_dfe_engine::context::ControllerContext;
+    use otel_arrow_dfe_engine::testing::processor::TestRuntime;
+    use otel_arrow_dfe_engine::testing::test_node;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+    use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+        Gauge, Metric, MetricsData, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+    };
+    use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+    use otel_arrow_dfe_pdata::OtapPayload;
+    use otel_arrow_dfe_telemetry::metrics::MetricValue;
+    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/collector-views/q01/collector-views.json"
+    );
+    /// 2026-01-01T00:00:00Z, a window end.
+    const T_MS: u64 = 1_767_225_600_000;
+
+    /// One message of `data`: a sample per `(series, timestamp ms, value)`.
+    pub(crate) fn message(samples: &[(u64, u64, f64)]) -> OtapPdata {
+        let points = samples
+            .iter()
+            .map(|&(series, ts, value)| {
+                NumberDataPoint::build()
+                    .time_unix_nano(ts * 1_000_000)
+                    .value_double(value)
+                    .attributes(vec![KeyValue::new(
+                        "label_0",
+                        AnyValue::new_string(format!("l{series}")),
+                    )])
+                    .finish()
+            })
+            .collect::<Vec<_>>();
+        let metric = Metric::build()
+            .name("data")
+            .data_gauge(Gauge::new(points))
+            .finish();
+        let data = MetricsData::new(vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![metric],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]);
+        OtapPdata::new_todo_context(
+            OtapPayload::try_from(OtlpProtoMessage::Metrics(data)).expect("from OTLP"),
+        )
+    }
+
+    /// The counters of metric set `set` in `registry`, by the set's `view`
+    /// attribute (empty without one) and counter name.
+    pub(crate) fn counters(
+        registry: &TelemetryRegistryHandle,
+        set: &str,
+    ) -> BTreeMap<(String, String), u64> {
+        let mut out = BTreeMap::new();
+        registry.visit_current_metrics_with_item_attrs(
+            |desc, _, attributes, values| {
+                if desc.name != set {
+                    return;
+                }
+                let view = attributes
+                    .iter()
+                    .find(|(key, _)| *key == "view")
+                    .map_or("", |(_, value)| value);
+                for (field, value) in values {
+                    if let MetricValue::U64(value) = value {
+                        *out.entry((view.to_string(), field.name.to_string()))
+                            .or_default() += value;
+                    }
+                }
+            },
+            false,
+        );
+        out
+    }
+
+    /// Three series in the window ending at T, and a NaN; then a sample of
+    /// the next window, which closes it (three states), and a late sample of
+    /// it. The counters report 7 folded, 1 late, 1 rejected and 3 states for
+    /// q01's view.
+    #[test]
+    fn reports_per_view_counters() {
+        let runtime = TestRuntime::new();
+        let registry = runtime.metrics_registry();
+        let pipeline_ctx = ControllerContext::new(registry.clone()).pipeline_context_with(
+            "grp".into(),
+            "pipeline".into(),
+            0,
+            1,
+            0,
+        );
+        let mut node_config = NodeUserConfig::new_processor_config(COLLECTOR_VIEWS_URN);
+        node_config.config = serde_json::json!({ "planner_views": FIXTURE });
+        let processor = create(&pipeline_ctx, &node_config).expect("q01 loads");
+        let processor = ProcessorWrapper::local(
+            processor,
+            test_node(runtime.config().name.clone()),
+            Arc::new(node_config),
+            runtime.config(),
+        );
+        let reporter = runtime.metrics_reporter();
+        runtime
+            .set_processor(processor)
+            .run_test(move |mut ctx| async move {
+                let window = (0..3)
+                    .flat_map(|s| [(s, T_MS - 3_000, 1.0), (s, T_MS - 1_000, 2.0)])
+                    .chain([(0, T_MS - 2_000, f64::NAN)])
+                    .collect::<Vec<_>>();
+                ctx.process(Message::PData(message(&window))).await.unwrap();
+                let next = [(0, T_MS + 1_000, 3.0), (1, T_MS - 500, 4.0)];
+                ctx.process(Message::PData(message(&next))).await.unwrap();
+                assert_eq!(ctx.drain_pdata().await.len(), 1, "the closed window");
+                ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter: reporter,
+                }))
+                .await
+                .unwrap();
+            })
+            // Gives the collection loop time to take the report.
+            .validate(|_| async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await
+            });
+        let view = "data.asap_view.1".to_string();
+        let expected: BTreeMap<_, _> = [
+            ("samples.folded", 7),
+            ("samples.late", 1),
+            ("samples.rejected", 1),
+            ("states.emitted", 3),
+        ]
+        .into_iter()
+        .map(|(name, value)| ((view.clone(), name.to_string()), value))
+        .collect();
+        assert_eq!(counters(&registry, "processor.collector_views"), expected);
+    }
+}

@@ -44,6 +44,7 @@ otel-arrow-dfe-pdata = { git = "https://github.com/open-telemetry/otel-arrow", r
 otel-arrow-dfe-pdata-views = { git = "https://github.com/open-telemetry/otel-arrow", rev = "3e85c3460361446ebfce99e9f35fffd2dd5ab740", package = "otel-arrow-dfe-pdata-views", optional = true }
 otel-arrow-dfe-state = { git = "https://github.com/open-telemetry/otel-arrow", rev = "3e85c3460361446ebfce99e9f35fffd2dd5ab740", package = "otel-arrow-dfe-state", optional = true }
 otel-arrow-dfe-telemetry = { git = "https://github.com/open-telemetry/otel-arrow", rev = "3e85c3460361446ebfce99e9f35fffd2dd5ab740", package = "otel-arrow-dfe-telemetry", optional = true }
+otel-arrow-dfe-telemetry-macros = { git = "https://github.com/open-telemetry/otel-arrow", rev = "3e85c3460361446ebfce99e9f35fffd2dd5ab740", package = "otel-arrow-dfe-telemetry-macros", optional = true }
 otel-arrow-dfe-core-nodes = { git = "https://github.com/open-telemetry/otel-arrow", rev = "3e85c3460361446ebfce99e9f35fffd2dd5ab740", package = "otel-arrow-dfe-core-nodes", optional = true }
 otel-arrow-dfe-controller = { git = "https://github.com/open-telemetry/otel-arrow", rev = "3e85c3460361446ebfce99e9f35fffd2dd5ab740", package = "otel-arrow-dfe-controller", optional = true }
 linkme = { version = "0.3", optional = true }
@@ -66,6 +67,8 @@ futures = { version = "0.3", optional = true }
 ahash = { version = "0.8", optional = true }
 
 [dev-dependencies]
+# Lets unit tests register a node's metrics without a running pipeline.
+otel-arrow-dfe-engine = { git = "https://github.com/open-telemetry/otel-arrow", rev = "3e85c3460361446ebfce99e9f35fffd2dd5ab740", package = "otel-arrow-dfe-engine", features = ["test-utils"] }
 serde_json = "1"
 # The full Tokio runtime is required by the live OTAP pipeline integration test.
 tokio = { version = "1", features = ["full"] }
@@ -91,6 +94,7 @@ otap-engine = [
     "dep:otel-arrow-dfe-pdata-views",
     "dep:otel-arrow-dfe-state",
     "dep:otel-arrow-dfe-telemetry",
+    "dep:otel-arrow-dfe-telemetry-macros",
     "dep:otel-arrow-dfe-core-nodes",
     "dep:linkme",
     "dep:async-trait",
