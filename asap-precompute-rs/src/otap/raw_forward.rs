@@ -5,9 +5,9 @@
 //! ([`super::planner_views`]) and drops every metric the file marks
 //! `backend_reads_raw: false`; every other metric, including one the plan
 //! does not read, passes with its context (a message that drops nothing is
-//! forwarded as received; one that drops some is re-encoded as OTLP). A
-//! message left with no metric is acknowledged instead of forwarded, and one
-//! that does not convert to OTLP is refused (nack).
+//! forwarded as received; one that drops some is copied without them, on
+//! the OTLP bytes). A message left with no metric is acknowledged instead of
+//! forwarded, and one that is not well-formed OTLP is refused (nack).
 //!
 //! ```yaml
 //! raw_forward:
@@ -21,6 +21,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::node::NodeUserConfig;
+use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::config::ProcessorConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::{AckMsg, NackMsg};
@@ -34,8 +35,14 @@ use otel_arrow_dfe_engine::{ConsumerEffectHandlerExtension, ProcessorFactory};
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_otap::OTAP_PROCESSOR_FACTORIES;
 use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
-use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::MetricsData;
-use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+use otel_arrow_dfe_pdata::proto::consts::field_num::metrics::{
+    METRICS_DATA_RESOURCE_METRICS, METRIC_NAME, RESOURCE_METRICS_SCOPE_METRICS,
+    SCOPE_METRICS_METRICS,
+};
+use otel_arrow_dfe_pdata::proto::consts::wire_types;
+use otel_arrow_dfe_pdata::views::otlp::bytes::decode::{
+    read_fixed32, read_fixed64, read_len_delim, read_varint,
+};
 use otel_arrow_dfe_pdata::{OtapPayload, TryIntoWithOptions};
 use serde::Deserialize;
 
@@ -52,35 +59,13 @@ pub struct RawForwardConfig {
     pub planner_views: PathBuf,
 }
 
-/// Removes from `data` every metric `views` marks `backend_reads_raw:
-/// false`, and the scopes and resources left empty; returns how many metrics
-/// it removed.
-pub fn drop_collector_only_metrics(data: &mut MetricsData, views: &PlannerViews) -> usize {
-    let mut dropped = 0;
-    for resource in &mut data.resource_metrics {
-        for scope in &mut resource.scope_metrics {
-            let before = scope.metrics.len();
-            scope
-                .metrics
-                .retain(|metric| !views.drops_raw(&metric.name));
-            dropped += before - scope.metrics.len();
-        }
-        resource
-            .scope_metrics
-            .retain(|scope| !scope.metrics.is_empty());
-    }
-    data.resource_metrics
-        .retain(|resource| !resource.scope_metrics.is_empty());
-    dropped
-}
-
 /// What [`filter`] does with one message.
 pub enum Filtered {
     /// Forward this message: as received, or without the dropped metrics.
     Forward(OtapPdata),
     /// Every metric was dropped: acknowledge this message upstream.
     Consumed(OtapPdata),
-    /// The message does not convert to OTLP: refuse it upstream.
+    /// The message is not well-formed OTLP: refuse it upstream.
     Refused {
         /// Why.
         reason: String,
@@ -89,8 +74,13 @@ pub enum Filtered {
     },
 }
 
-/// Applies [`drop_collector_only_metrics`] to one message. A message of
-/// another signal, or one that drops nothing, is forwarded as received.
+/// Drops from one message every metric `views` marks `backend_reads_raw:
+/// false`, and the scopes and resources left empty. A message of another
+/// signal, or one that drops nothing, is forwarded as received.
+///
+/// It works on the OTLP bytes without decoding them: the bytes of every
+/// kept field are copied as received, and only the messages holding a
+/// dropped metric get a new length.
 pub fn filter(pdata: OtapPdata, views: &PlannerViews) -> Filtered {
     if !views.backend_reads_raw.values().any(|reads| !reads) {
         return Filtered::Forward(pdata);
@@ -98,42 +88,170 @@ pub fn filter(pdata: OtapPdata, views: &PlannerViews) -> Filtered {
     // Arrow batches and OTLP bytes are reference-counted: a cheap copy to
     // forward or refuse as received.
     let received = pdata.clone();
-    match without_collector_only_metrics(pdata, views) {
-        Ok(Some(filtered)) => filtered,
-        Ok(None) => Filtered::Forward(received),
+    let (context, payload) = pdata.into_parts();
+    let bytes: OtlpProtoBytes = match payload.try_into_with_default() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Filtered::Refused {
+                reason: format!("to OTLP: {e}"),
+                pdata: received,
+            }
+        }
+    };
+    let OtlpProtoBytes::ExportMetricsRequest(bytes) = bytes else {
+        return Filtered::Forward(received);
+    };
+    let mut kept = Vec::with_capacity(bytes.len());
+    match copy_request(&bytes, views, &mut kept) {
         Err(reason) => Filtered::Refused {
             reason,
             pdata: received,
         },
+        Ok(Copied { dropped: 0, .. }) => Filtered::Forward(received),
+        Ok(Copied { kept: 0, .. }) => Filtered::Consumed(received),
+        Ok(_) => {
+            let payload =
+                OtapPayload::from(OtlpProtoBytes::new_from_bytes(SignalType::Metrics, kept));
+            Filtered::Forward(OtapPdata::new(context, payload))
+        }
     }
 }
 
-/// `pdata` without the metrics `views` drops; `None` when it drops none.
-fn without_collector_only_metrics(
-    pdata: OtapPdata,
-    views: &PlannerViews,
-) -> Result<Option<Filtered>, String> {
-    let (context, payload) = pdata.into_parts();
-    let bytes: OtlpProtoBytes = payload
-        .try_into_with_default()
-        .map_err(|e| format!("to OTLP: {e}"))?;
-    let OtlpProtoMessage::Metrics(mut data) =
-        OtlpProtoMessage::try_from(bytes).map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
+/// What copying one message without the dropped metrics left.
+struct Copied {
+    /// Metrics dropped.
+    dropped: usize,
+    /// Children kept: resources of a request, scopes of a resource,
+    /// metrics of a scope.
+    kept: usize,
+}
+
+/// Copies an `ExportMetricsServiceRequest` (or `MetricsData`) to `out`.
+fn copy_request(buf: &[u8], views: &PlannerViews, out: &mut Vec<u8>) -> Result<Copied, String> {
+    copy_message(buf, out, METRICS_DATA_RESOURCE_METRICS, |resource, out| {
+        copy_message(
+            resource,
+            out,
+            RESOURCE_METRICS_SCOPE_METRICS,
+            |scope, out| {
+                copy_message(scope, out, SCOPE_METRICS_METRICS, |metric, _| {
+                    let dropped = usize::from(views.drops_raw(metric_name(metric)?));
+                    Ok(Copied {
+                        dropped,
+                        kept: 1 - dropped,
+                    })
+                })
+            },
+        )
+    })
+}
+
+/// Copies the message `buf` to `out`, passing each `child` field's value to
+/// `copy_child`, which writes what it keeps of it when it drops something
+/// (a metric is kept or dropped whole, so writes nothing). A child that drops
+/// nothing is copied as received; one that drops something and keeps
+/// something is written with its new length; one that keeps nothing is
+/// left out.
+fn copy_message(
+    buf: &[u8],
+    out: &mut Vec<u8>,
+    child: u64,
+    mut copy_child: impl FnMut(&[u8], &mut Vec<u8>) -> Result<Copied, String>,
+) -> Result<Copied, String> {
+    let mut copied = Copied {
+        dropped: 0,
+        kept: 0,
     };
-    if drop_collector_only_metrics(&mut data, views) == 0 {
-        return Ok(None);
+    let mut scratch = Vec::new();
+    for field in fields(buf) {
+        let field = field?;
+        let Some(value) = field.value.filter(|_| field.number == child) else {
+            out.extend_from_slice(field.whole);
+            continue;
+        };
+        scratch.clear();
+        let Copied { dropped, kept } = copy_child(value, &mut scratch)?;
+        copied.dropped += dropped;
+        if kept == 0 {
+            continue;
+        }
+        copied.kept += 1;
+        if dropped == 0 {
+            out.extend_from_slice(field.whole);
+        } else {
+            write_varint(out, child << 3 | wire_types::LEN);
+            write_varint(out, scratch.len() as u64);
+            out.extend_from_slice(&scratch);
+        }
     }
-    let empty = data.resource_metrics.is_empty();
-    let payload = OtapPayload::try_from(OtlpProtoMessage::Metrics(data))
-        .map_err(|e| format!("from OTLP: {e}"))?;
-    let pdata = OtapPdata::new(context, payload);
-    Ok(Some(if empty {
-        Filtered::Consumed(pdata)
-    } else {
-        Filtered::Forward(pdata)
-    }))
+    Ok(copied)
+}
+
+/// A `Metric`'s name; empty when it has none.
+fn metric_name(metric: &[u8]) -> Result<&str, String> {
+    for field in fields(metric) {
+        let field = field?;
+        if let (METRIC_NAME, Some(name)) = (field.number, field.value) {
+            return std::str::from_utf8(name).map_err(|e| format!("metric name: {e}"));
+        }
+    }
+    Ok("")
+}
+
+/// One protobuf field.
+struct Field<'a> {
+    number: u64,
+    /// The whole field, tag included.
+    whole: &'a [u8],
+    /// A length-delimited field's value.
+    value: Option<&'a [u8]>,
+}
+
+/// The fields of the protobuf message `buf`, in order; an error ends them.
+fn fields(buf: &[u8]) -> impl Iterator<Item = Result<Field<'_>, String>> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        if pos >= buf.len() {
+            return None;
+        }
+        let start = pos;
+        let field = (|| {
+            let (tag, after_tag) = read_varint(buf, start)?;
+            let (value, end) = match tag & wire_types::PROTOBUF_TAG_BITMASK {
+                wire_types::VARINT => (None, read_varint(buf, after_tag)?.1),
+                wire_types::FIXED64 => (None, read_fixed64(buf, after_tag)?.1),
+                wire_types::FIXED32 => (None, read_fixed32(buf, after_tag)?.1),
+                wire_types::LEN => {
+                    let (value, end) = read_len_delim(buf, after_tag)?;
+                    (Some(value), end)
+                }
+                _ => return None,
+            };
+            Some((tag >> 3, value, end))
+        })();
+        Some(match field {
+            Some((number, value, end)) => {
+                pos = end;
+                Ok(Field {
+                    number,
+                    whole: &buf[start..end],
+                    value,
+                })
+            }
+            None => {
+                pos = buf.len();
+                Err(format!("malformed OTLP protobuf at byte {start}"))
+            }
+        })
+    })
+}
+
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
 }
 
 struct RawForward {
@@ -197,9 +315,15 @@ static RAW_FORWARD: ProcessorFactory<OtapPdata> = ProcessorFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
-        metric::Data, Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+    use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{
+        AnyValue, InstrumentationScope, KeyValue,
     };
+    use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+        metric::Data, Gauge, Metric, MetricsData, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+        Sum,
+    };
+    use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
+    use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 
     fn views() -> PlannerViews {
         super::super::planner_views::parse(include_str!(
@@ -276,5 +400,107 @@ mod tests {
             panic!("forwarded");
         };
         assert_eq!(names(out), ["data"]);
+    }
+
+    fn otlp_bytes(data: MetricsData) -> Vec<u8> {
+        let payload = OtapPayload::try_from(OtlpProtoMessage::Metrics(data)).unwrap();
+        let bytes: OtlpProtoBytes = payload.try_into_with_default().unwrap();
+        bytes.as_bytes().to_vec()
+    }
+
+    /// Several Resources and Scopes: some hold only `data`, one Scope is
+    /// empty, and the kept metrics carry attributes, units and a Sum.
+    fn mixed() -> MetricsData {
+        let point = |value: f64| {
+            NumberDataPoint::build()
+                .time_unix_nano(1_000_000_000u64)
+                .value_double(value)
+                .attributes(vec![KeyValue::new("job", AnyValue::new_string("j0"))])
+                .finish()
+        };
+        let gauge = |name: &str| {
+            Metric::build()
+                .name(name)
+                .unit("s")
+                .data_gauge(Gauge::new(vec![point(1.0), point(2.0)]))
+                .finish()
+        };
+        let sum = Metric::build()
+            .name("other_total")
+            .description("a counter")
+            .data_sum(Sum::new(2, true, vec![point(3.0)]))
+            .finish();
+        let scope = |name: &str, metrics: Vec<Metric>| {
+            ScopeMetrics::new(InstrumentationScope::build().name(name).finish(), metrics)
+        };
+        let resource = |name: &str, scopes: Vec<ScopeMetrics>| {
+            ResourceMetrics::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new(
+                        "service.name",
+                        AnyValue::new_string(name),
+                    )])
+                    .finish(),
+                scopes,
+            )
+        };
+        MetricsData::new(vec![
+            resource(
+                "a",
+                vec![
+                    scope("s1", vec![gauge("data"), gauge("other"), sum.clone()]),
+                    scope("s2", vec![gauge("data")]),
+                    scope("s3", vec![]),
+                    scope("s4", vec![gauge("other")]),
+                ],
+            ),
+            resource("b", vec![scope("s1", vec![gauge("data")])]),
+            resource("c", vec![scope("s1", vec![sum])]),
+        ])
+    }
+
+    /// The byte copy forwards exactly the bytes the decode, drop and
+    /// re-encode it replaced did: the received request without the metrics
+    /// only collector views read, and the Scopes and Resources left empty.
+    #[test]
+    fn copies_the_bytes_a_decode_and_reencode_would_send() {
+        let views = views();
+        let mut expected = mixed();
+        for resource in &mut expected.resource_metrics {
+            for scope in &mut resource.scope_metrics {
+                scope
+                    .metrics
+                    .retain(|metric| !views.drops_raw(&metric.name));
+            }
+            resource
+                .scope_metrics
+                .retain(|scope| !scope.metrics.is_empty());
+        }
+        expected
+            .resource_metrics
+            .retain(|resource| !resource.scope_metrics.is_empty());
+        assert_eq!(expected.resource_metrics.len(), 2, "b is dropped whole");
+
+        let received = OtapPdata::new_todo_context(OtapPayload::from(
+            OtlpProtoBytes::new_from_bytes(SignalType::Metrics, otlp_bytes(mixed())),
+        ));
+        let Filtered::Forward(out) = filter(received, &views) else {
+            panic!("forwarded");
+        };
+        let (_, payload) = out.into_parts();
+        let sent: OtlpProtoBytes = payload.try_into_with_default().unwrap();
+        assert_eq!(sent.as_bytes(), otlp_bytes(expected));
+    }
+
+    /// A request that is not protobuf is refused, as received.
+    #[test]
+    fn malformed_bytes_are_refused() {
+        let received = OtapPdata::new_todo_context(OtapPayload::from(
+            OtlpProtoBytes::new_from_bytes(SignalType::Metrics, vec![0x0a, 0x05, 0x01]),
+        ));
+        assert!(matches!(
+            filter(received, &views()),
+            Filtered::Refused { .. }
+        ));
     }
 }

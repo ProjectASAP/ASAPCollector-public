@@ -88,7 +88,7 @@ type Row = (u32, u64, f64);
 pub struct ViewExecutor {
     compiled: CompiledPhysicalDAG,
     /// The views, by source metric name.
-    metrics: HashMap<String, SourceMetric>,
+    metrics: HashMap<String, SourceMetric, ahash::RandomState>,
     pool: LocalPool,
     dropped: DroppedSamples,
 }
@@ -116,7 +116,7 @@ pub struct Closed {
 struct SourceMetric {
     /// Series key (`write_series_key` of resource, then point attributes)
     /// to series id.
-    ids: HashMap<String, u32>,
+    ids: HashMap<String, u32, ahash::RandomState>,
     /// By series id; `None` once evicted, until the id is reused.
     series: Vec<Option<Series>>,
     /// Evicted ids, reused first.
@@ -242,12 +242,12 @@ impl ViewExecutor {
     pub fn new(views: &PlannerViews) -> Result<Self, Error> {
         let roots: Vec<u64> = views.views.iter().map(|v| v.identity.node_id).collect();
         let compiled = compile(&views.dag, &[], &roots)?;
-        let mut metrics: HashMap<String, SourceMetric> = HashMap::new();
+        let mut metrics: HashMap<String, SourceMetric, ahash::RandomState> = HashMap::default();
         for view in &views.views {
             let metric = metrics
                 .entry(view.source_metric.clone())
                 .or_insert_with(|| SourceMetric {
-                    ids: HashMap::new(),
+                    ids: HashMap::default(),
                     series: Vec::new(),
                     free_ids: Vec::new(),
                     groups: Vec::new(),

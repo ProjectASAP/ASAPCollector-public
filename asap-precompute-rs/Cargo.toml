@@ -62,6 +62,8 @@ asap-types = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "a569a2
 # pinned above.
 asap-executor = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "a569a23a5a303c0fb1c165a863e3dc4dd92a15e3", package = "asap-executor", optional = true }
 futures = { version = "0.3", optional = true }
+# A fast hasher for the collector views' per-point series lookup.
+ahash = { version = "0.8", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
@@ -99,6 +101,7 @@ otap-engine = [
     "dep:asap-types",
     "dep:asap-executor",
     "dep:futures",
+    "dep:ahash",
 ]
 
 # The deployable collector: the official OTAP engine controller with the

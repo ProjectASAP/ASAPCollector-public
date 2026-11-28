@@ -369,6 +369,7 @@ dependencies = [
 name = "asap-precompute-rs"
 version = "0.1.0"
 dependencies = [
+ "ahash 0.8.12",
  "arrow-array",
  "arrow-schema",
  "asap-executor",
