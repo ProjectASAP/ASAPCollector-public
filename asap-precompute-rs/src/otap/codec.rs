@@ -54,8 +54,10 @@ use thiserror::Error;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_pdata::encode::encode_metrics_otap_batch;
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
+use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
 use otel_arrow_dfe_pdata::views::otap::OtapMetricsView;
-use otel_arrow_dfe_pdata::{OtapPayload, TryIntoWithOptions};
+use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
+use otel_arrow_dfe_pdata::{OtapPayload, PayloadData, TryIntoWithOptions};
 use otel_arrow_dfe_pdata_views::views::common::{
     AnyValueView, AttributeView, InstrumentationScopeView, Str, ValueType,
 };
@@ -1427,19 +1429,29 @@ pub fn decode_pdata_to_observations(pdata: OtapPdata) -> Result<DecodeOutcome, C
 /// point to `f` instead of collecting them. The observation is one buffer
 /// rewritten per point, so a hot path decodes without allocating per point.
 /// Returns the number of non-scalar data points skipped.
+///
+/// OTLP bytes are read in place ([`RawMetricsData`]), not converted to OTAP
+/// Arrow records first.
 pub fn decode_each(pdata: OtapPdata, f: impl FnMut(&Observation)) -> Result<usize, CodecError> {
     let (_context, payload) = pdata.into_parts();
-    let arrow_records: OtapArrowRecords = payload
-        .try_into_with_default()
-        .map_err(|e| CodecError::Decode(format!("{e}")))?;
+    match payload.into_data() {
+        PayloadData::OtlpBytes(OtlpProtoBytes::ExportMetricsRequest(bytes)) => {
+            let view =
+                RawMetricsData::try_new(&bytes).map_err(|e| CodecError::Decode(format!("{e}")))?;
+            decode_view(&view, f)
+        }
+        PayloadData::OtlpBytes(_) => Ok(0),
+        PayloadData::OtapArrowRecords(records @ OtapArrowRecords::Metrics(_)) => {
+            let view = OtapMetricsView::try_from(&records)
+                .map_err(|e| CodecError::Decode(format!("{e}")))?;
+            decode_view(&view, f)
+        }
+        PayloadData::OtapArrowRecords(_) => Ok(0),
+    }
+}
 
-    let OtapArrowRecords::Metrics(_) = &arrow_records else {
-        return Ok(0);
-    };
-
-    let view = OtapMetricsView::try_from(&arrow_records)
-        .map_err(|e| CodecError::Decode(format!("{e}")))?;
-
+/// [`decode_each`] over either representation's view.
+fn decode_view<V: MetricsView>(view: &V, f: impl FnMut(&Observation)) -> Result<usize, CodecError> {
     let mut acc = DecodeAccumulator {
         scratch: Observation::default(),
         sink: f,
@@ -1554,7 +1566,7 @@ pub fn decode_each(pdata: OtapPdata, f: impl FnMut(&Observation)) -> Result<usiz
                             .unwrap_or(0),
                         _ => 0,
                     };
-                }
+                };
             }
         }
     }
@@ -1563,16 +1575,28 @@ pub fn decode_each(pdata: OtapPdata, f: impl FnMut(&Observation)) -> Result<usiz
 }
 
 /// Overwrites `labels[index]` (appending if needed) with `key=value`,
-/// reusing the label's string buffers.
+/// reusing the label's string buffers; a part already equal (the usual case
+/// for keys, point after point) is left alone.
 fn set_label(labels: &mut Vec<KeyValue>, index: usize, key: &[u8], value: &[u8]) {
     if index == labels.len() {
         labels.push(KeyValue::default());
     }
     let label = &mut labels[index];
-    label.key.clear();
-    label.key.push_str(&String::from_utf8_lossy(key));
-    label.value.clear();
-    label.value.push_str(&String::from_utf8_lossy(value));
+    set_text(&mut label.key, key);
+    set_text(&mut label.value, value);
+}
+
+/// Overwrites `text` with `bytes` read as UTF-8 (lossily, as
+/// `String::from_utf8_lossy`).
+fn set_text(text: &mut String, bytes: &[u8]) {
+    if text.as_bytes() == bytes {
+        return;
+    }
+    text.clear();
+    match std::str::from_utf8(bytes) {
+        Ok(s) => text.push_str(s),
+        Err(_) => text.push_str(&String::from_utf8_lossy(bytes)),
+    }
 }
 
 /// Passes one `Observation` per data point to `sink` while walking the real

@@ -156,9 +156,21 @@ pub(crate) fn write_series_key(
     labels: &[KeyValue],
     aggregate_by: &[String],
 ) {
-    use std::fmt::Write;
     buf.clear();
-    let _ = write!(buf, "{agg_id}");
+    // `agg_id` in decimal, without the formatting machinery: this runs per
+    // point.
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    let mut rest = agg_id;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    buf.push_str(std::str::from_utf8(&digits[start..]).expect("ASCII digits"));
     buf.push('|');
     write_attributes_key(buf, resource_labels, &[]);
     buf.push('|');

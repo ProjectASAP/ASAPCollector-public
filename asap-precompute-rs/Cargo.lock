@@ -369,6 +369,7 @@ dependencies = [
 name = "asap-precompute-rs"
 version = "0.1.0"
 dependencies = [
+ "ahash 0.8.12",
  "arrow-array",
  "arrow-schema",
  "asap-executor",
@@ -388,6 +389,7 @@ dependencies = [
  "otel-arrow-dfe-pdata-views",
  "otel-arrow-dfe-state",
  "otel-arrow-dfe-telemetry",
+ "otel-arrow-dfe-telemetry-macros",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

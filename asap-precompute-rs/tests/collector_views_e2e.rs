@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use asap_precompute_rs::otap::codec::decode_each;
+use asap_precompute_rs::otap::codec::{decode_each, encode_envelopes_to_pdata};
 use asap_precompute_rs::otap::planner_views;
 use asap_precompute_rs::otap::view_executor::ViewExecutor;
 use asap_sketchlib::DdSketch;
@@ -400,4 +400,102 @@ fn otlp_in_view_states_out() {
         }
     }
     assert_eq!(points, 3, "one state per series");
+}
+
+/// `batches` messages of `data` (10 samples per second per series) under two
+/// Resources × 40 series, crossing windows, with `other` beside it; values
+/// of a fixed xorshift stream.
+fn stream(batches: u64) -> Vec<MetricsData> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64 * 1000.0
+    };
+    (0..batches)
+        .map(|batch| {
+            let resources: Vec<ResourceMetrics> = (0..2)
+                .map(|job| {
+                    let points: Vec<NumberDataPoint> = (0..40)
+                        .flat_map(|series| (0..10).map(move |sample| (series, sample)))
+                        .map(|(series, sample)| {
+                            NumberDataPoint::build()
+                                .time_unix_nano(
+                                    (T_MS + 1_000 * batch + 100 * sample + 1) * 1_000_000,
+                                )
+                                .value_double(next())
+                                .attributes(vec![
+                                    string("region", &format!("r{}", series % 3)),
+                                    string("service", &format!("s{series}")),
+                                    string("label_0", &format!("l{}", series % 7)),
+                                ])
+                                .finish()
+                        })
+                        .collect();
+                    let data = Metric::build()
+                        .name("data")
+                        .data_gauge(Gauge::new(points))
+                        .finish();
+                    let other = Metric::build()
+                        .name("other")
+                        .data_gauge(Gauge::new(vec![NumberDataPoint::build()
+                            .time_unix_nano((T_MS + 1_000 * batch + 1) * 1_000_000)
+                            .value_double(1.0)
+                            .finish()]))
+                        .finish();
+                    ResourceMetrics::new(
+                        Resource::build()
+                            .attributes(vec![string("service.name", &format!("j{job}"))])
+                            .finish(),
+                        vec![ScopeMetrics::new(
+                            InstrumentationScope::build().name("app.meter").finish(),
+                            vec![data, other],
+                        )],
+                    )
+                })
+                .collect();
+            MetricsData::new(resources)
+        })
+        .collect()
+}
+
+/// The states the executor emits for [`stream`] (12 s, three windows), as
+/// the OTLP bytes the exporter sends, are the golden bytes: decoding and
+/// series interning may change, the states and their encoding may not. Set
+/// `ASAP_UPDATE_GOLDEN=1` to rewrite the file.
+#[test]
+fn emitted_states_match_the_golden_bytes() {
+    let views = planner_views::load(std::path::Path::new(FIXTURE)).unwrap();
+    let mut executor = ViewExecutor::new(&views).unwrap();
+    let mut emitted = Vec::new();
+    let mut take = |closed: asap_precompute_rs::otap::view_executor::Closed| {
+        assert!(closed.failures.is_empty(), "{:?}", closed.failures);
+        if closed.states.is_empty() {
+            return;
+        }
+        let (_, payload) = encode_envelopes_to_pdata(&closed.states)
+            .unwrap()
+            .into_parts();
+        let bytes: OtlpProtoBytes = payload.try_into_with_default().unwrap();
+        emitted.extend((bytes.as_bytes().len() as u32).to_le_bytes());
+        emitted.extend(bytes.as_bytes());
+    };
+    for data in stream(12) {
+        decode_each(pdata(data), |obs| executor.observe(obs)).unwrap();
+        take(executor.flush());
+    }
+    take(executor.drain());
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/collector-views-states.bin"
+    );
+    if std::env::var_os("ASAP_UPDATE_GOLDEN").is_some() {
+        std::fs::write(path, &emitted).unwrap();
+    }
+    assert!(emitted.len() > 10_000, "states of three windows");
+    assert!(
+        emitted == std::fs::read(path).unwrap(),
+        "the emitted states differ from {path}"
+    );
 }
