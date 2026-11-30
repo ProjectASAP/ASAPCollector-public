@@ -1,0 +1,97 @@
+{
+  "query_workload": {
+    "language": "promql",
+    "query_batch": null,
+    "repeating_queries": [
+      {
+        "query": "sum_over_time(data[1m])",
+        "demand": {
+          "fixed_interval_at": {
+            "interval": 5000,
+            "evaluation_phase": 0
+          }
+        },
+        "requirements": {},
+        "predictability": {
+          "predictable": {
+            "known_at": null
+          }
+        }
+      },
+      {
+        "query": "count_over_time(data[1m])",
+        "demand": {
+          "fixed_interval_at": {
+            "interval": 5000,
+            "evaluation_phase": 0
+          }
+        },
+        "requirements": {},
+        "predictability": {
+          "predictable": {
+            "known_at": null
+          }
+        }
+      },
+      {
+        "query": "avg_over_time(data[1m])",
+        "demand": {
+          "fixed_interval_at": {
+            "interval": 5000,
+            "evaluation_phase": 0
+          }
+        },
+        "requirements": {},
+        "predictability": {
+          "predictable": {
+            "known_at": null
+          }
+        }
+      },
+      {
+        "query": "min_over_time(data[1m])",
+        "demand": {
+          "fixed_interval_at": {
+            "interval": 5000,
+            "evaluation_phase": 0
+          }
+        },
+        "requirements": {},
+        "predictability": {
+          "predictable": {
+            "known_at": null
+          }
+        }
+      },
+      {
+        "query": "max_over_time(data[1m])",
+        "demand": {
+          "fixed_interval_at": {
+            "interval": 5000,
+            "evaluation_phase": 0
+          }
+        },
+        "requirements": {},
+        "predictability": {
+          "predictable": {
+            "known_at": null
+          }
+        }
+      }
+    ]
+  },
+  "data_workload": {
+    "arrival": {
+      "ingesting": {
+        "rows_per_second": 100000.0
+      }
+    },
+    "sources": {
+      "data": {
+        "series_count": 10000,
+        "sample_interval": 100,
+        "metric_type": "gauge"
+      }
+    }
+  }
+}

@@ -18,10 +18,12 @@
 //! v1 accepts each output as a leaf view: a `SummaryTumblingWindowChain`
 //! over a `Scan` of `TimeSeries { metric }`, with only label `Filter`s
 //! between them, and reads it into a [`CollectorView`] in the planner's
-//! terms: the sketch, its `Scan`, the tumbling width and where its states
-//! go. θ (an out-of-range size is an error, never a default) and the label
-//! predicates on the way are checked, not kept: ASAPPlanner's executor
-//! builds the states from the sub-DAG itself ([`super::view_executor`]).
+//! terms: the summary family (a sketch, or an exact accumulator such as
+//! `Sum`), its `Scan`, the tumbling width and where its states go. θ (an
+//! out-of-range size is an error, never a default), an exact family the
+//! capabilities exclude, and the label predicates on the way are checked,
+//! not kept: ASAPPlanner's executor builds the states from the sub-DAG
+//! itself ([`super::view_executor`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -37,7 +39,9 @@ use asap_types::plan::materialized_view::InstallableDagError;
 use asap_types::plan::physical_asap_dag::{
     PhysicalASAPDAG, PhysicalASAPDAGNode, PhysicalASAPNodeId,
 };
-use asap_types::summary_type::{parameter_list, SketchParams, SummaryInputExpr, SummaryUpdate};
+use asap_types::summary_type::{
+    parameter_list, ExactKind, SketchParams, SummaryFamily, SummaryInputExpr, SummaryUpdate,
+};
 use serde::Deserialize;
 
 use super::capabilities::{
@@ -80,9 +84,9 @@ pub struct CollectorViewsFile {
 /// One checked collector view, in the planner's terms: what a window state
 /// of the collector must build, one state per series.
 ///
-/// Example (q01): `source_metric: "data"`, `scan_node: 0`, `sketch:
-/// DDSketch`, `tumbling_window_width_ms: 5000`, `retention_ms: 60000`,
-/// `output_metric_name: "data.asap_view.1"`.
+/// Example (q01): `source_metric: "data"`, `scan_node: 0`, `summary:
+/// Sketch(DDSketch)`, `tumbling_window_width_ms: 5000`, `retention_ms:
+/// 60000`, `output_metric_name: "data.asap_view.1"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectorView {
     /// The identity stamped on each of its states.
@@ -93,8 +97,8 @@ pub struct CollectorView {
     pub scan_node: PhysicalASAPNodeId,
     /// The name its states are emitted under: `<metric>.asap_view.<node_id>`.
     pub output_metric_name: String,
-    /// The chain's sketch.
-    pub sketch: SketchAlgorithm,
+    /// The chain's summary family: a sketch, or an exact accumulator.
+    pub summary: SummaryFamily,
     /// The chain's tumbling window width, positive.
     pub tumbling_window_width_ms: u64,
     /// The view node's `retention_ms`: how far back from the newest window
@@ -286,7 +290,13 @@ fn leaf_view(
             "must be positive",
         ));
     }
-    let sketch = sketch(chain, summary_type, input, capabilities)?;
+    let summary = match summary_type {
+        FieldDataType::ExactAggregate(kind, _) => {
+            exact(chain, *kind, input, capabilities)?;
+            SummaryFamily::Exact(*kind)
+        }
+        _ => SummaryFamily::Sketch(sketch(chain, summary_type, input, capabilities)?),
+    };
 
     if let Some(filter) = filter {
         check_label_predicates(
@@ -350,7 +360,7 @@ fn leaf_view(
         output_metric_name: format!("{metric}{VIEW_NAME_INFIX}{id}"),
         source_metric: metric,
         scan_node,
-        sketch,
+        summary,
         tumbling_window_width_ms: *tumbling_window_width_ms,
         retention_ms,
     })
@@ -481,6 +491,45 @@ fn sketch(
         ));
     }
     Ok(*algorithm)
+}
+
+/// Checks an exact accumulator chain of `kind`: it folds each sample's value,
+/// has no θ, and no exclusion the capabilities' `executor` expands into (in
+/// the planner's reading, every exact family is supported unless one rules
+/// it out) matches it.
+fn exact(
+    chain: &PhysicalASAPDAGNode,
+    kind: ExactKind,
+    input: &SummaryUpdate,
+    capabilities: &CollectorCapabilities,
+) -> Result<(), PlannerViewsError> {
+    let id = chain.id;
+    let sample_value = SummaryUpdate {
+        item: None,
+        weight: SummaryInputExpr::Column(ColumnRef::SampleValue),
+    };
+    if *input != sample_value {
+        return Err(not_executable(
+            id,
+            "input",
+            format!("an exact {kind:?} reads the sample value, not {input:?}"),
+        ));
+    }
+    if let Some(parameters) = &chain.parameters {
+        return Err(not_executable(
+            id,
+            "parameters",
+            format!("an exact {kind:?} has no θ, not {parameters:?}"),
+        ));
+    }
+    if let Some(source) = capabilities.exclusion_of(chain) {
+        return Err(not_executable(
+            id,
+            "summary_type",
+            format!("an exact {kind:?} is excluded by the collector's {source}"),
+        ));
+    }
+    Ok(())
 }
 
 /// The `SKETCH_TYPES` row θ `parameters` size: the one whose algorithm's
@@ -628,7 +677,10 @@ mod tests {
         assert_eq!(view.source_metric, "data");
         assert_eq!(view.scan_node, 0);
         assert_eq!(view.output_metric_name, "data.asap_view.1");
-        assert_eq!(view.sketch, SketchAlgorithm::DDSketch);
+        assert_eq!(
+            view.summary,
+            SummaryFamily::Sketch(SketchAlgorithm::DDSketch)
+        );
         assert_eq!(view.tumbling_window_width_ms, 5000);
         assert_eq!(view.retention_ms, 60_000);
         assert!(loaded.drops_raw("data"));
@@ -741,5 +793,79 @@ mod tests {
     fn unknown_fields_are_refused() {
         let text = q01_with(|f| f["extra"] = 1.into());
         assert!(matches!(parse(&text), Err(PlannerViewsError::Parse(_))));
+    }
+
+    const EXACT: &str =
+        include_str!("../../tests/fixtures/collector-views/exact/collector-views.json");
+
+    /// `EXACT` with `edit` applied to its `Sum` chain node.
+    fn exact_sum_with(edit: impl FnOnce(&mut serde_json::Value)) -> (String, PhysicalASAPNodeId) {
+        let mut file: serde_json::Value = serde_json::from_str(EXACT).unwrap();
+        let node = file["dag"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|n| {
+                n["payload"]["ASAP"]["SummaryTumblingWindowChain"]["summary_type"]
+                    == serde_json::json!({"ExactAggregate": ["Sum", "Sum"]})
+            })
+            .unwrap();
+        let id = node["id"].as_u64().unwrap() as PhysicalASAPNodeId;
+        edit(node);
+        (file.to_string(), id)
+    }
+
+    /// The control plane's cut of `sum`, `count`, `avg`, `min` and
+    /// `max_over_time(data[1m])`: four exact views, `Sum`, `Count`, `Min`
+    /// and `Max` per series in 5 s windows, with no θ; `data` is not read
+    /// raw.
+    #[test]
+    fn exact_views_load() {
+        let loaded = parse(EXACT).expect("loads");
+        let mut families: Vec<SummaryFamily> = loaded.views.iter().map(|v| v.summary).collect();
+        families.sort_by_key(|f| format!("{f:?}"));
+        assert_eq!(
+            families,
+            [
+                ExactKind::Count,
+                ExactKind::Max,
+                ExactKind::Min,
+                ExactKind::Sum
+            ]
+            .map(SummaryFamily::Exact)
+        );
+        for view in &loaded.views {
+            assert_eq!(view.source_metric, "data");
+            assert_eq!(view.tumbling_window_width_ms, 5_000);
+        }
+        assert!(loaded.drops_raw("data"));
+    }
+
+    /// An exact chain the capabilities exclude (a `Counter`, ruled out by
+    /// `counter_semantics`) is refused at `summary_type`.
+    #[test]
+    fn an_excluded_exact_family_is_refused() {
+        let (text, id) = exact_sum_with(|node| {
+            node["payload"]["ASAP"]["SummaryTumblingWindowChain"]["summary_type"] =
+                serde_json::json!({"ExactAggregate": ["Counter", "Counter"]});
+            node["output_schema"]["fields"][1]["dtype"] =
+                serde_json::json!({"ExactAggregate": ["Counter", "Counter"]});
+        });
+        assert_eq!(refused_field(&text), (id, "summary_type".into()));
+    }
+
+    /// An exact chain over anything but the sample value, or with θ, is
+    /// refused.
+    #[test]
+    fn an_exact_chain_needs_the_sample_value_and_no_theta() {
+        let (text, id) = exact_sum_with(|node| {
+            node["payload"]["ASAP"]["SummaryTumblingWindowChain"]["input"]["weight"] =
+                serde_json::json!({"Constant": 1.0});
+        });
+        assert_eq!(refused_field(&text), (id, "input".into()));
+        let (text, id) = exact_sum_with(|node| {
+            node["parameters"] = serde_json::json!({"DDSketch": {"alpha": 0.05}});
+        });
+        assert_eq!(refused_field(&text), (id, "parameters".into()));
     }
 }

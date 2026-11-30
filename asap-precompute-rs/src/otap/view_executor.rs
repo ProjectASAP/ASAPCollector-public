@@ -28,8 +28,14 @@
 //! closes every window of its group ending before its own window starts, and
 //! [`ViewExecutor::close_idle`] every window ending before a time (the
 //! processor's idle timer). Closing a window ends its run's streams; the run
-//! seals its states, each encoded to ASAPv1 into a [`SketchEnvelope`]
-//! carrying the view's identity, the series' attributes and the window.
+//! seals its states, each encoded into a [`SketchEnvelope`] carrying the
+//! view's identity, the series' attributes and the window: a sketch as its
+//! ASAPv1 bytes, an exact accumulator (`Sum`, `Count`, `Min`, `Max`) as the
+//! executor's view layout of it (`StateColumn::view_bytes`, its fixed-width
+//! little-endian record, e.g. a `Sum`'s sum, compensation and whether it saw
+//! a sample), the bytes ASAPQuery-backend keeps for the state it builds of
+//! the same view. A sketch's state counts its samples; an exact state's
+//! window counts them as they are sent ([`WindowRun::sample_counts`]).
 //!
 //! A sample of a window its group has closed is late. If the window is still
 //! within the views' retention (the view nodes' `retention_ms`, counted back
@@ -38,8 +44,10 @@
 //! only. Correction runs close at the next [`ViewExecutor::close_idle`] (the
 //! idle timer, so within a timer period) or [`ViewExecutor::drain`], and
 //! their states ([`Closed::corrections`]) are encoded exactly as the
-//! window's own: the same view, series and window, ASAPv1 of the late
-//! samples. ASAPQuery-backend merges a correction into the committed window.
+//! window's own: the same view, series and window, the state of the late
+//! samples. ASAPQuery-backend merges a correction into the committed window:
+//! a sketch by its merge, an exact state by its own (sums and counts add, a
+//! minimum or maximum is the smaller or larger).
 //! A late sample beyond retention is dropped, and a value a view's sketch
 //! refuses (NaN, ±Inf, a DDSketch magnitude outside its range) is rejected:
 //! both are counted per view, as is every sample a view takes
@@ -80,6 +88,7 @@ use asap_executor::planner::ir::schema::{DataType, FieldDataType, PROMQL_SERIES_
 use asap_executor::planner::ir::{ASAPOp, Operator};
 use asap_executor::planner::plan::materialized_view::MaterializedView;
 use asap_executor::planner::plan::physical_asap_dag::{PhysicalASAPDAG, PhysicalASAPNodeId};
+use asap_executor::planner::summary_type::SummaryFamily;
 use asap_executor::runtime::{IngestionOutputs, Limits, OutputStream, RunContext, Scope};
 use asap_executor::sources::{DataStore, MaterializedViewRequest, RawDataRequest};
 use asap_executor::summary_kernels::{DDSketchAccumulator, DatasketchesKLLAccumulator};
@@ -219,15 +228,15 @@ struct RunGroup {
     late_rows: Vec<Row>,
 }
 
-/// What a view's states are emitted as, and the values its sketch takes.
+/// What a view's states are emitted as, and the values its summary takes.
 struct GroupView {
     /// Its position in [`PlannerViews::views`].
     index: usize,
     identity: Arc<ViewIdentity>,
     output_metric_name: String,
-    sketch: SketchAlgorithm,
+    summary: SummaryFamily,
     sketch_type: SketchType,
-    /// The executor's kernel for the view's sketch, used only to check a
+    /// The executor's kernel for the view's summary, used only to check a
     /// value as the run will.
     domain: Box<dyn AccumulatorUpdater>,
 }
@@ -255,6 +264,10 @@ struct WindowRun {
     senders: Vec<Vec<UnboundedSender<Batch>>>,
     /// Set when the run finishes.
     result: RunResult,
+    /// The samples sent to the run, by series id, when the group has an
+    /// exact view: an exact state does not count its samples (a `Sum` keeps
+    /// its sum only), so its envelope's `count` comes from here.
+    sample_counts: Option<Vec<u64>>,
 }
 
 /// A window's run outcome, set by the run's task when it finishes.
@@ -496,7 +509,8 @@ impl ViewExecutor {
     /// next sequence of its lineage; and evicts the series no open window or
     /// correction run holds.
     fn seal(&mut self, closed: &mut Closed, corrections: bool, open: bool) {
-        // (metric, group, window end, run result, is a correction).
+        // (metric, group, window end, (run result, sample counts), is a
+        // correction).
         let mut closing = Vec::new();
         for (name, metric) in &mut self.metrics {
             for (index, group) in metric.groups.iter_mut().enumerate() {
@@ -510,17 +524,17 @@ impl ViewExecutor {
                         .windows
                         .split_off(&group.closed_through_ms.saturating_add(1));
                     for (end, run) in std::mem::replace(&mut group.windows, still_open) {
-                        closing.push((name.clone(), index, end, run.result, false));
+                        closing.push((name.clone(), index, end, run.finish(), false));
                     }
                 }
                 if open {
                     for (end, run) in std::mem::take(&mut group.windows) {
-                        closing.push((name.clone(), index, end, run.result, false));
+                        closing.push((name.clone(), index, end, run.finish(), false));
                     }
                 }
                 if corrections {
                     for (end, run) in std::mem::take(&mut group.corrections) {
-                        closing.push((name.clone(), index, end, run.result, true));
+                        closing.push((name.clone(), index, end, run.finish(), true));
                     }
                 }
             }
@@ -529,7 +543,7 @@ impl ViewExecutor {
             return;
         }
         self.pool.run_until_stalled();
-        for (name, index, end, result, correction) in &closing {
+        for (name, index, end, (result, sample_counts), correction) in &closing {
             let metric = self.metrics.get_mut(name).expect("a closing metric");
             let group = &mut metric.groups[*index];
             let sequences = group.sequences.entry(*end).or_default();
@@ -564,6 +578,7 @@ impl ViewExecutor {
                                 *end,
                                 group.width_ms,
                                 &metric.series,
+                                sample_counts.as_deref(),
                                 &mut lineage,
                                 &mut states,
                             )?;
@@ -696,40 +711,46 @@ impl RunGroup {
         dag: &PhysicalASAPDAG,
         compiled: &CompiledPhysicalDAG,
     ) -> Result<(), Error> {
-        if !matches!(
-            view.sketch,
-            SketchAlgorithm::DDSketch | SketchAlgorithm::KLL
-        ) {
-            return Err(Error::Invalid(format!(
-                "node {}: the collector does not encode {:?} states",
-                view.identity.node_id, view.sketch
-            )));
-        }
-        let spec = SKETCH_TYPES
-            .iter()
-            .find(|spec| spec.algorithm == view.sketch)
-            .expect("the loader accepts only SKETCH_TYPES sketches");
+        let sketch_type = match view.summary {
+            SummaryFamily::Sketch(sketch @ (SketchAlgorithm::DDSketch | SketchAlgorithm::KLL)) => {
+                SKETCH_TYPES
+                    .iter()
+                    .find(|spec| spec.algorithm == sketch)
+                    .expect("the loader accepts only SKETCH_TYPES sketches")
+                    .sketch_type
+            }
+            // The loader accepts only the families the capabilities do not
+            // exclude: `Sum`, `Count`, `Min` and `Max`.
+            SummaryFamily::Exact(_) => SketchType::Exact,
+            other => {
+                return Err(Error::Invalid(format!(
+                    "node {}: the collector does not encode {other:?} states",
+                    view.identity.node_id
+                )))
+            }
+        };
         let node = dag
             .nodes
             .iter()
             .find(|n| n.id as u64 == view.identity.node_id)
             .expect("a loaded view is a node of the DAG");
-        let Operator::ASAP(ASAPOp::SummaryTumblingWindowChain { input, .. }) = &node.payload else {
+        let Operator::ASAP(ASAPOp::SummaryTumblingWindowChain {
+            summary_type,
+            input,
+            ..
+        }) = &node.payload
+        else {
             unreachable!("a loaded view is a SummaryTumblingWindowChain");
         };
-        let domain = create_planner_accumulator(
-            &FieldDataType::Sketch(view.sketch),
-            node.parameters.as_ref(),
-            input,
-        )
-        .map_err(|e| Error::Invalid(format!("node {}: {e}", view.identity.node_id)))?;
+        let domain = create_planner_accumulator(summary_type, node.parameters.as_ref(), input)
+            .map_err(|e| Error::Invalid(format!("node {}: {e}", view.identity.node_id)))?;
         self.roots.push(view.identity.node_id);
         self.views.push(GroupView {
             index,
             identity: Arc::clone(&view.identity),
             output_metric_name: view.output_metric_name.clone(),
-            sketch: view.sketch,
-            sketch_type: spec.sketch_type,
+            summary: view.summary,
+            sketch_type,
             domain,
         });
         if self.scan_nodes.contains(&view.scan_node) {
@@ -860,6 +881,15 @@ impl RunGroup {
             Entry::Occupied(run) => run.into_mut(),
             Entry::Vacant(slot) => slot.insert(self.open(end, compiled, pool)?),
         };
+        if let Some(counts) = &mut run.sample_counts {
+            for &(id, _, _) in rows {
+                let id = id as usize;
+                if counts.len() <= id {
+                    counts.resize(id + 1, 0);
+                }
+                counts[id] += 1;
+            }
+        }
         let columns = TextColumns::new(rows, codes);
         for (slot, senders) in self.scans.iter().zip(&run.senders) {
             let batch = slot.batch(rows, &columns, series)?;
@@ -915,7 +945,23 @@ impl RunGroup {
                 *finished.borrow_mut() = Some(run.await);
             })
             .map_err(|e| Error::Invalid(format!("cannot start a window's run: {e}")))?;
-        Ok(WindowRun { senders, result })
+        let counts_samples = self
+            .views
+            .iter()
+            .any(|view| matches!(view.summary, SummaryFamily::Exact(_)));
+        Ok(WindowRun {
+            senders,
+            result,
+            sample_counts: counts_samples.then(Vec::new),
+        })
+    }
+}
+
+impl WindowRun {
+    /// Ends the run's input (dropping its streams), keeping what its states
+    /// are encoded with: its outcome and its sample counts.
+    fn finish(self) -> (RunResult, Option<Vec<u64>>) {
+        (self.result, self.sample_counts)
     }
 }
 
@@ -1033,14 +1079,17 @@ impl ScanSlot {
 }
 
 /// Appends one envelope per row of `batch`, a run's output for `view` of
-/// the window ending at `end_ms`: the row's state as ASAPv1, under the
-/// view's identity and name, with its series' attributes.
+/// the window ending at `end_ms`: the row's state ([`state_bytes`]), under
+/// the view's identity and name, with its series' attributes.
+/// `sample_counts` are the run's, by series id.
+#[allow(clippy::too_many_arguments)]
 fn encode(
     view: &GroupView,
     batch: &Batch,
     end_ms: u64,
     width_ms: u64,
     series: &[Option<Series>],
+    sample_counts: Option<&[u64]>,
     lineage: &mut impl FnMut(&Series) -> Lineage,
     out: &mut Vec<SketchEnvelope>,
 ) -> Result<(), Error> {
@@ -1059,12 +1108,18 @@ fn encode(
     let texts = identities.values().as_string::<i32>();
     for row in 0..batch.num_rows() {
         let text = texts.value(identities.keys().value(row) as usize);
-        let series = text
+        let id = text
             .parse::<usize>()
             .ok()
-            .and_then(|id| series.get(id)?.as_ref())
+            .filter(|&id| series.get(id).is_some_and(Option::is_some))
             .ok_or_else(|| Error::Invalid(format!("an unknown series identity {text:?}")))?;
-        let (payload, count) = asapv1(view.sketch, state.1, indices.value(row) as usize)?;
+        let series = series[id].as_ref().expect("checked");
+        let (payload, count) = state_bytes(view.summary, state.1, indices.value(row) as usize)?;
+        let count = count.unwrap_or_else(|| {
+            sample_counts
+                .and_then(|counts| counts.get(id).copied())
+                .unwrap_or(0)
+        });
         out.push(SketchEnvelope {
             schema_version: 1,
             sketch_type: view.sketch_type,
@@ -1102,6 +1157,29 @@ fn random_epoch() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     std::collections::hash_map::RandomState::new().hash_one((now, std::process::id()))
+}
+
+/// State `index` of `states` as the bytes the collector sends, and the
+/// samples it holds when the state counts them: a sketch's ASAPv1 bytes and
+/// count; an exact state's view layout (`StateColumn::view_bytes`, the
+/// bytes ASAPQuery-backend stores the state as) and `None`.
+fn state_bytes(
+    summary: SummaryFamily,
+    states: &StateColumn,
+    index: usize,
+) -> Result<(Vec<u8>, Option<u64>), Error> {
+    match summary {
+        SummaryFamily::Sketch(sketch) => {
+            let (bytes, count) = asapv1(sketch, states, index)?;
+            Ok((bytes, Some(count)))
+        }
+        SummaryFamily::Exact(kind) => {
+            let bytes = states.view_bytes(index).ok_or_else(|| {
+                Error::Invalid(format!("an exact {kind:?} state has no view layout"))
+            })?;
+            Ok((bytes.into_owned(), None))
+        }
+    }
 }
 
 /// State `index` of `states` as ASAPv1 bytes, and the samples it holds.
@@ -1145,6 +1223,7 @@ fn asapv1(
 mod tests {
     use super::*;
     use crate::observation::ObservationValue;
+    use asap_executor::planner::summary_type::ExactKind;
     use asap_executor::sources::InMemoryDataStore;
     use asap_executor::values::Value;
     use asap_sketchlib::DdSketch;
@@ -1341,7 +1420,7 @@ mod tests {
                 for row in 0..batch.num_rows() {
                     let text = texts.value(dict.keys().value(row) as usize);
                     let (bytes, _) =
-                        asapv1(view.sketch, states, indices.value(row) as usize).unwrap();
+                        state_bytes(view.summary, states, indices.value(row) as usize).unwrap();
                     out.insert((keys[text].clone(), end), bytes);
                 }
             }
@@ -2210,5 +2289,308 @@ mod tests {
             bytes_of(&states, 1),
             executor_build(Q01_LABELS, 1, &samples)
         );
+    }
+
+    const EXACT: &str =
+        include_str!("../../tests/fixtures/collector-views/exact/collector-views.json");
+
+    /// The exact fixture's view nodes, by family: `Sum`, `Count`, `Min`,
+    /// `Max` per series in 5 s windows over `data`.
+    fn exact_nodes() -> [(ExactKind, u64); 4] {
+        let views = super::super::planner_views::parse(EXACT).expect("loads");
+        [
+            ExactKind::Sum,
+            ExactKind::Count,
+            ExactKind::Min,
+            ExactKind::Max,
+        ]
+        .map(|kind| {
+            let view = views
+                .views
+                .iter()
+                .find(|v| v.summary == SummaryFamily::Exact(kind))
+                .unwrap_or_else(|| panic!("no {kind:?} view"));
+            assert_eq!(view.tumbling_window_width_ms, 5_000);
+            (kind, view.identity.node_id)
+        })
+    }
+
+    /// An exact state's value from its view-layout record: a `Sum`'s sum
+    /// plus its compensation, a `Count`, or a `Min`'s or `Max`'s value
+    /// (`None`: no sample).
+    fn exact_value(kind: ExactKind, record: &[u8]) -> Option<f64> {
+        let word = |i: usize| u64::from_le_bytes(record[8 * i..8 * i + 8].try_into().unwrap());
+        match kind {
+            ExactKind::Sum => {
+                assert_eq!(record.len(), 24);
+                (word(2) == 1).then(|| f64::from_bits(word(0)) + f64::from_bits(word(1)))
+            }
+            ExactKind::Count => {
+                assert_eq!(record.len(), 8);
+                Some(word(0) as f64)
+            }
+            ExactKind::Min | ExactKind::Max => {
+                assert_eq!(record.len(), 16);
+                (word(0) == 1).then(|| f64::from_bits(word(1)))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Series 0's samples on both sides of the window end T (Prometheus
+    /// windows `(end - 5 s, end]`): T - 5 s itself is in the window before;
+    /// T - 4999 ms, T - 2500 ms and T are in the window ending at T; T + 1 ms
+    /// and T + 5 s in the window ending at T + 5 s. Each view's state of
+    /// each window holds exactly its window's samples, its envelope counts
+    /// them, and the states are the golden vectors: the executor's
+    /// fixed-width little-endian view layout, which ASAPQuery-backend
+    /// stores for the state it builds of the same view.
+    #[test]
+    fn exact_views_build_per_window_states_on_prometheus_boundaries() {
+        let samples: Vec<Observation> = [
+            (T - 5_000, 100.0),
+            (T - 4_999, 1.0),
+            (T - 2_500, 4.0),
+            (T, 2.5),
+            (T + 1, 10.0),
+            (T + 5_000, -3.0),
+        ]
+        .into_iter()
+        .map(|(ts, value)| sample(0, ts, value))
+        .collect();
+        let states = build(EXACT, &samples, 2);
+        let states = by_key(&states);
+        let series = series_key(&samples[0].resource_labels, &samples[0].labels);
+        // (window end, samples, golden record per view: little-endian
+        // 8-byte words).
+        const SEEN: &str = "0100000000000000";
+        const NO_COMPENSATION: &str = "0000000000000000";
+        let golden = [
+            (
+                T - 5_000,
+                1,
+                [
+                    // Sum 100.0.
+                    format!("0000000000005940{NO_COMPENSATION}{SEEN}"),
+                    // Count 1.
+                    "0100000000000000".to_string(),
+                    // Min, Max 100.0.
+                    format!("{SEEN}0000000000005940"),
+                    format!("{SEEN}0000000000005940"),
+                ],
+            ),
+            (
+                T,
+                3,
+                [
+                    // Sum 7.5, count 3, min 1.0, max 4.0.
+                    format!("0000000000001e40{NO_COMPENSATION}{SEEN}"),
+                    "0300000000000000".to_string(),
+                    format!("{SEEN}000000000000f03f"),
+                    format!("{SEEN}0000000000001040"),
+                ],
+            ),
+            (
+                T + 5_000,
+                2,
+                [
+                    // Sum 7.0, count 2, min -3.0, max 10.0.
+                    format!("0000000000001c40{NO_COMPENSATION}{SEEN}"),
+                    "0200000000000000".to_string(),
+                    format!("{SEEN}00000000000008c0"),
+                    format!("{SEEN}0000000000002440"),
+                ],
+            ),
+        ];
+        assert_eq!(states.len(), 4 * golden.len());
+        for (end, count, records) in golden {
+            for ((kind, node), record) in exact_nodes().into_iter().zip(records) {
+                let state = states[&(node, series.clone(), end)];
+                assert_eq!(state.sketch_type, SketchType::Exact, "{kind:?}");
+                assert_eq!(state.metric_name, format!("data.asap_view.{node}"));
+                assert_eq!(
+                    (state.window_start_ms, state.window_end_ms),
+                    (end - 5_000, end)
+                );
+                assert_eq!(state.count, count, "{kind:?} {end}");
+                assert_eq!(hex(&state.payload), record, "{kind:?} {end}");
+            }
+        }
+    }
+
+    /// The exact views' states are byte-for-byte the executor's own build
+    /// of the same samples (as ASAPQuery-backend builds the view: one batch
+    /// per window), whatever the batching here, and hold the window's sum,
+    /// count, minimum and maximum.
+    #[test]
+    fn exact_states_are_the_executors_own_build() {
+        let samples = samples();
+        let states = build(EXACT, &samples, 7);
+        for (kind, node) in exact_nodes() {
+            let reference = executor_build(EXACT, node, &samples);
+            assert_eq!(reference.len(), 18, "{kind:?}");
+            for batch in [1, 7, 100] {
+                assert_eq!(
+                    bytes_of(&build(EXACT, &samples, batch), node),
+                    reference,
+                    "{kind:?}, {batch} per flush"
+                );
+            }
+            for ((_, series, end), state) in
+                by_key(&states).into_iter().filter(|(k, _)| k.0 == node)
+            {
+                let values: Vec<f64> = samples
+                    .iter()
+                    .filter(|obs| {
+                        series_key(&obs.resource_labels, &obs.labels) == series
+                            && window_end_ms(obs.timestamp_ms, 5_000) == end
+                    })
+                    .map(|obs| obs.value.float)
+                    .collect();
+                let expected = match kind {
+                    ExactKind::Sum => values.iter().sum(),
+                    ExactKind::Count => values.len() as f64,
+                    ExactKind::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
+                    _ => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                };
+                let value = exact_value(kind, &state.payload).unwrap();
+                assert!(
+                    (value - expected).abs() <= 1e-9 * expected.abs(),
+                    "{kind:?} {end}: {value} vs {expected}"
+                );
+                assert_eq!(state.count, values.len() as u64);
+            }
+        }
+    }
+
+    /// A late sample of a closed window within retention goes to a
+    /// correction state of that window, as for a sketch: per view, the
+    /// window's state merged with its correction (sums and counts added,
+    /// the smaller minimum, the larger maximum) is the state of all the
+    /// window's samples on time, and the correction counts the late samples.
+    #[test]
+    fn exact_corrections_merge_into_the_on_time_state() {
+        // Integral values, so a sum is exact in any order.
+        let samples: Vec<Observation> = samples()
+            .into_iter()
+            .map(|mut obs| {
+                obs.value = ObservationValue::float((obs.value.float * 8.0).round());
+                obs
+            })
+            .collect();
+        let on_time = build(EXACT, &samples, 7);
+        let on_time = by_key(&on_time);
+        let (late, early): (Vec<Observation>, Vec<Observation>) = samples
+            .iter()
+            .cloned()
+            .partition(|obs| obs.timestamp_ms == T - 5_000 + 10);
+        let views = super::super::planner_views::parse(EXACT).unwrap();
+        let mut executor = ViewExecutor::new(&views).unwrap();
+        let mut windows = Vec::new();
+        for obs in &early {
+            executor.observe(obs);
+        }
+        windows.extend(states(executor.flush()));
+        for obs in &late {
+            executor.observe(obs);
+        }
+        let closed = executor.flush();
+        assert!(
+            closed.corrections.is_empty(),
+            "a flush keeps corrections open"
+        );
+        windows.extend(states(closed));
+        let closed = executor.drain();
+        let corrections = closed.corrections.clone();
+        windows.extend(states(closed));
+        assert_eq!(corrections.len(), 4 * 6, "one per view and series");
+        assert!(executor
+            .counts()
+            .iter()
+            .all(|c| c.folded == 6 * 8 * 3 && c.beyond_retention == 0 && c.rejected == 0));
+        let windows = by_key(&windows);
+        assert_eq!(windows.len(), on_time.len());
+        let nodes: Map<u64, ExactKind> = exact_nodes().into_iter().map(|(k, n)| (n, k)).collect();
+        for (key, correction) in by_key(&corrections) {
+            let kind = nodes[&key.0];
+            assert_eq!(key.2, T);
+            assert_eq!(correction.count, 1);
+            assert_eq!(correction.sketch_type, SketchType::Exact);
+            let window = windows[&key];
+            assert_eq!(window.count, 7);
+            let (a, b) = (
+                exact_value(kind, &window.payload).unwrap(),
+                exact_value(kind, &correction.payload).unwrap(),
+            );
+            let merged = match kind {
+                ExactKind::Sum | ExactKind::Count => a + b,
+                ExactKind::Min => a.min(b),
+                _ => a.max(b),
+            };
+            assert_eq!(
+                merged,
+                exact_value(kind, &on_time[&key].payload).unwrap(),
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// Exact states carry the lineage frame as sketches do: per view,
+    /// series and window a full (0), then a delta per emission of the open
+    /// window and per correction. Two corrections of one late sample of the
+    /// same value each are equal records (`Count` 1, `Sum` 5.0) but
+    /// sequences 1 and 2 of their lineage, so the backend merges both, and
+    /// the increments add up to the window's state.
+    #[test]
+    fn exact_deltas_and_equal_corrections_carry_distinct_sequences() {
+        let views = super::super::planner_views::parse(EXACT).unwrap();
+        let mut executor = ViewExecutor::with_epoch(&views, 9).unwrap();
+        executor.observe(&sample(0, T - 4_000, 1.0));
+        let full = states(executor.emit_open());
+        executor.observe(&sample(0, T - 3_000, 2.0));
+        let delta = states(executor.emit_open());
+        // The next window's sample closes the window ending at T.
+        executor.observe(&sample(0, T + 1, 3.0));
+        let closed = states(executor.flush());
+        let mut corrections = Vec::new();
+        for _ in 0..2 {
+            executor.observe(&sample(0, T - 1_000, 5.0));
+            corrections.push(executor.close_idle(T + 1));
+        }
+        let corrections: Vec<Vec<SketchEnvelope>> =
+            corrections.into_iter().map(|c| c.corrections).collect();
+        for (kind, node) in exact_nodes() {
+            let of_view = |states: &[SketchEnvelope]| -> Vec<(u64, u64, Vec<u8>)> {
+                states
+                    .iter()
+                    .filter(|s| s.view.as_ref().unwrap().node_id == node && s.window_end_ms == T)
+                    .map(|s| {
+                        let lineage = s.lineage.expect("an exact state has a lineage");
+                        assert_eq!(lineage.producer_epoch, 9);
+                        (lineage.sequence, s.count, s.payload.clone())
+                    })
+                    .collect()
+            };
+            let [(s0, c0, _)] = of_view(&full)[..] else {
+                panic!("{kind:?} full")
+            };
+            let [(s1, c1, _)] = of_view(&delta)[..] else {
+                panic!("{kind:?} delta")
+            };
+            assert!(of_view(&closed).is_empty(), "nothing new at the close");
+            let [(s2, c2, ref first)] = of_view(&corrections[0])[..] else {
+                panic!("{kind:?} first correction")
+            };
+            let [(s3, c3, ref second)] = of_view(&corrections[1])[..] else {
+                panic!("{kind:?} second correction")
+            };
+            assert_eq!((s0, s1, s2, s3), (0, 1, 2, 3), "{kind:?}");
+            assert_eq!((c0, c1, c2, c3), (1, 1, 1, 1), "{kind:?}");
+            assert_eq!(first, second, "{kind:?}: equal records, distinct sequences");
+        }
     }
 }
