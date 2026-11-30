@@ -174,7 +174,7 @@ mod tests {
             CMSObserver.observe(&mut sketch, &obs).expect("observe");
         }
         let attr_key = attributes_key(&labels, &[]);
-        assert_eq!(attr_key, "host=h1;");
+        assert_eq!(attr_key, r#"{host="h1"}"#);
         assert!(sketch.estimate_count(attr_key.as_bytes()) >= 25.0);
         assert!(sketch.estimate_count(b"flow_count") < 25.0);
     }
