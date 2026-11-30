@@ -1839,8 +1839,8 @@ struct DecodeMetric {
 
 impl DecodeMetric {
     /// The sketch type of the metric's states: a collector view's, from θ
-    /// in its view state key; a hand-configured sketch's, from the
-    /// Resource's `sketch.type`.
+    /// in its view state key (a key without θ is an exact accumulator's);
+    /// a hand-configured sketch's, from the Resource's `sketch.type`.
     fn sketch_type(&self, schema: &DecodeSchema) -> Result<SketchType, CodecError> {
         let Some(view) = &self.view else {
             return parse_sketch_type(schema.sketch_type.as_deref());
@@ -1848,9 +1848,10 @@ impl DecodeMetric {
         let key: ViewStateKey = serde_json::from_str(&view.view_state_key).map_err(|e| {
             CodecError::Decode(format!("metric {}: {META_VIEW_STATE_KEY}: {e}", self.name))
         })?;
-        key.logical_properties
-            .parameters()
-            .and_then(super::planner_views::sketch_type_spec_of)
+        let Some(parameters) = key.logical_properties.parameters() else {
+            return Ok(SketchType::Exact);
+        };
+        super::planner_views::sketch_type_spec_of(parameters)
             .map(|spec| spec.sketch_type)
             .ok_or_else(|| {
                 CodecError::Decode(format!(
@@ -2560,6 +2561,43 @@ mod tests {
         );
         assert_eq!(env.count, 50);
         assert_eq!(env.payload, state.payload);
+    }
+
+    /// An exact view's state (the exact fixture's `Sum`, whose key has no
+    /// θ) round-trips as `Exact` with its view-layout bytes and count.
+    #[test]
+    fn exact_view_state_round_trips_through_otap_arrow() {
+        let views = super::super::planner_views::parse(include_str!(
+            "../../tests/fixtures/collector-views/exact/collector-views.json"
+        ))
+        .unwrap();
+        let sum = views
+            .views
+            .iter()
+            .find(|v| {
+                v.summary
+                    == asap_types::summary_type::SummaryFamily::Exact(
+                        asap_types::summary_type::ExactKind::Sum,
+                    )
+            })
+            .unwrap();
+        let mut state = q01_state(1_767_225_600_000);
+        state.sketch_type = SketchType::Exact;
+        state.view = Some(Arc::clone(&sum.identity));
+        state.metric_name = sum.output_metric_name.clone();
+        // Sum 7.5, no compensation, seen.
+        state.payload = [7.5f64.to_le_bytes(), 0f64.to_le_bytes(), 1u64.to_le_bytes()].concat();
+        state.count = 3;
+        let pdata = encode_envelopes_to_pdata(std::slice::from_ref(&state)).expect("encode");
+        let decoded = decode_pdata_to_observations(pdata).expect("decode");
+        let [obs] = decoded.observations.as_slice() else {
+            panic!("one state");
+        };
+        let env = obs.value.envelope.as_ref().expect("a state");
+        assert_eq!(env.view, state.view);
+        assert_eq!(env.sketch_type, SketchType::Exact, "a key without θ");
+        assert_eq!(env.payload, state.payload);
+        assert_eq!(env.count, 3);
     }
 
     /// Through OTAP Arrow and the OTAP → OTLP conversion, the state is an

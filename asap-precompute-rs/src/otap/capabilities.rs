@@ -8,7 +8,14 @@
 //!   except that each `supported_summaries` entry is the planner's
 //!   `SupportedSummary` wrapped as `{"summary", "input", "parameters"}`. The
 //!   sketches, their input kind and their parameter ranges come from the
-//!   processor's dispatch table ([`SKETCH_TYPES`]).
+//!   processor's dispatch table ([`SKETCH_TYPES`]). It is read with the
+//!   planner's semantics in full: `supported_summaries` lists sketches only,
+//!   and every exact accumulator family is supported unless an exclusion
+//!   the fields expand into (`DeploymentCapabilities::exclusions`) rules it
+//!   out. The collector builds `Sum`, `Count`, `Min` and `Max` per series
+//!   and window over the sample value; `counter_semantics` (no reset
+//!   handling, no extrapolation) rules out the order-sensitive `Counter`
+//!   and `IRate` states ([`CollectorCapabilities::exclusion_of`]).
 //! - `predicate_ops`: the label comparisons the runtime's matchers
 //!   ([`MatchOp`], `PrecomputeConfig::matchers`) evaluate, for every
 //!   operator that takes a predicate. The processor's own config sets no
@@ -22,10 +29,13 @@
 use std::time::Duration;
 
 use asap_types::deployment_capabilities::{
-    CounterSemanticsSupport, DeploymentCapabilities, SupportedSummary,
+    CandidateDescription, CounterSemanticsSupport, DeploymentCapabilities, ExclusionSource,
+    SupportedSummary,
 };
 use asap_types::ir::operator::{OperatorKind, Reduction, Source};
 use asap_types::ir::scalar::CompareOpKind;
+use asap_types::plan::physical_asap_dag::PhysicalASAPDAGNode;
+use asap_types::stages::PhysicalProperties;
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
 
@@ -33,7 +43,10 @@ use super::config::{PluginConfig, SketchInput, SketchParameter, SKETCH_TYPES};
 use crate::matchers::MatchOp;
 
 /// The version of this format; a reader refuses one it does not know.
-pub const CAPABILITIES_VERSION: u32 = 1;
+/// Version 2: `executor` is read with the planner's semantics in full, so
+/// the exact accumulator families it does not exclude are built (version 1
+/// built sketches only, with the same JSON).
+pub const CAPABILITIES_VERSION: u32 = 2;
 
 /// What `asap-collector --print-capabilities` prints.
 #[derive(Debug, Serialize)]
@@ -121,6 +134,29 @@ fn serialize_parameters<S: Serializer>(
         map.serialize_entry(parameter.name, &parameter.range)?;
     }
     map.end()
+}
+
+impl CollectorCapabilities {
+    /// The capability of `executor` that rules out `node` in the planner's
+    /// reading: the source of the first of its exclusions
+    /// (`DeploymentCapabilities::exclusions`) that matches the node's
+    /// operator, θ, timing and lifetime. `None` when none does, e.g. for
+    /// an ingestion-time exact `Sum` chain.
+    pub fn exclusion_of(&self, node: &PhysicalASAPDAGNode) -> Option<ExclusionSource> {
+        let candidate = CandidateDescription {
+            operator: &node.payload,
+            parameters: node.parameters.as_ref(),
+            physical_properties: PhysicalProperties::new(node.output_state.timing, node.lifetime)
+                .ok()?,
+            read_summary_type: None,
+        };
+        self.executor
+            .deployment_capabilities()
+            .exclusions()
+            .into_iter()
+            .find(|excluded| excluded.exclusion.matches(&candidate))
+            .map(|excluded| excluded.source)
+    }
 }
 
 /// One operator the collector runs, with the limits of that operator only.
@@ -389,6 +425,73 @@ mod tests {
         );
         assert!(matches!(loaded.placement.partitioned_by, Partition::Series));
         assert_eq!(loaded.window_close_delay_ms, 6000);
+    }
+
+    /// The printed `executor`, read as the planner reads it, supports the
+    /// exact `Sum`, `Count`, `Min` and `Max` families (no exclusion rules
+    /// any of them out) and excludes the order-sensitive `Counter` and
+    /// `IRate` ones.
+    #[test]
+    fn exact_accumulators_are_in_the_printed_capabilities() {
+        use asap_types::summary_type::{ExactKind, SummaryFamily};
+        let json: serde_json::Value = serde_json::from_str(&capabilities_json()).unwrap();
+        assert_eq!(json["capabilities_version"], 2);
+        let mut executor = json["executor"].clone();
+        executor["supported_summaries"] = serde_json::Value::Null;
+        let parsed: DeploymentCapabilities = serde_json::from_value(executor).unwrap();
+        let excluded: Vec<SummaryFamily> = parsed
+            .exclusions()
+            .iter()
+            .filter_map(|excluded| excluded.exclusion.family_excluded_outright())
+            .collect();
+        for kind in [
+            ExactKind::Sum,
+            ExactKind::Count,
+            ExactKind::Min,
+            ExactKind::Max,
+        ] {
+            assert!(!excluded.contains(&SummaryFamily::Exact(kind)), "{kind:?}");
+        }
+        for kind in [ExactKind::Counter, ExactKind::IRate] {
+            assert!(excluded.contains(&SummaryFamily::Exact(kind)), "{kind:?}");
+        }
+    }
+
+    /// The exact fixture's chains (ingestion-time `Sum`, `Count`, `Min` and
+    /// `Max` per series) match no exclusion; the same chain of a `Counter`
+    /// matches `counter_semantics`'.
+    #[test]
+    fn exact_chains_match_no_exclusion_but_a_counters_does() {
+        use asap_types::plan::physical_asap_dag::PhysicalASAPDAG;
+        #[derive(serde::Deserialize)]
+        struct File {
+            dag: PhysicalASAPDAG,
+        }
+        let file: File = serde_json::from_str(include_str!(
+            "../../tests/fixtures/collector-views/exact/collector-views.json"
+        ))
+        .unwrap();
+        let capabilities = collector_capabilities();
+        let chains: Vec<&PhysicalASAPDAGNode> = file
+            .dag
+            .nodes
+            .iter()
+            .filter(|node| {
+                OperatorKind::of(&node.payload) == OperatorKind::SummaryTumblingWindowChain
+            })
+            .collect();
+        assert_eq!(chains.len(), 4);
+        for chain in &chains {
+            assert_eq!(capabilities.exclusion_of(chain), None, "node {}", chain.id);
+        }
+        let mut counter = serde_json::to_value(chains[0]).unwrap();
+        counter["payload"]["ASAP"]["SummaryTumblingWindowChain"]["summary_type"] =
+            serde_json::json!({"ExactAggregate": ["Counter", "Counter"]});
+        let counter: PhysicalASAPDAGNode = serde_json::from_value(counter).unwrap();
+        assert_eq!(
+            capabilities.exclusion_of(&counter),
+            Some(ExclusionSource::CounterResetsNotHandled)
+        );
     }
 
     /// `executor`, with each entry replaced by its `summary`, is the

@@ -85,13 +85,21 @@ fn run(views: &str, mode: &str, series: usize, rate: u64, seconds: u64) -> (Dura
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let views = planner_views::parse(views).expect("views load");
     // The `sketches` mode builds q01's view: one DDSketch view, 5 s windows.
-    let [view] = views.views.as_slice() else {
-        panic!("one view");
-    };
-    assert_eq!(
-        (view.sketch, view.tumbling_window_width_ms),
-        (asap_sketchlib::SketchAlgorithm::DDSketch, 5_000)
-    );
+    // The `executor` mode builds any views, e.g. the exact fixture's.
+    if mode == "sketches" {
+        let [view] = views.views.as_slice() else {
+            panic!("one view");
+        };
+        assert_eq!(
+            (view.summary, view.tumbling_window_width_ms),
+            (
+                asap_types::summary_type::SummaryFamily::Sketch(
+                    asap_sketchlib::SketchAlgorithm::DDSketch
+                ),
+                5_000
+            )
+        );
+    }
     let mut executor = (mode == "executor").then(|| ViewExecutor::new(&views).expect("compiles"));
     let sketches = (mode == "sketches").then(|| {
         let config = PrecomputeConfig {
