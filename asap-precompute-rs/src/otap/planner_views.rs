@@ -6,7 +6,7 @@
 //!
 //! ```json
 //! {"planner_wire_version": 16, "plan_id": "<PhysicalASAPDAG::plan_id() of the installed plan>",
-//!  "commit_grace_ms": 8000, "backend_reads_raw": {"data": false},
+//!  "backend_reads_raw": {"data": false},
 //!  "outputs": [1], "dag": <PhysicalASAPDAG>}
 //! ```
 //!
@@ -63,10 +63,6 @@ pub struct CollectorViewsFile {
     pub planner_wire_version: u32,
     /// `PhysicalASAPDAG::plan_id()` of the installed plan (not of `dag`).
     pub plan_id: String,
-    /// How long after a window's end the backend commits it: read by the
-    /// data plane, accepted and not kept here.
-    #[allow(dead_code)]
-    commit_grace_ms: serde::de::IgnoredAny,
     /// Per metric a `Scan` of the plan reads: whether the backend still
     /// reads its raw samples. `raw_forward` drops the metrics marked `false`.
     pub backend_reads_raw: BTreeMap<String, bool>,
@@ -716,6 +712,16 @@ mod tests {
             parse(&text),
             Err(PlannerViewsError::InvalidDag(_))
         ));
+    }
+
+    /// ASAPQuery-backend writes no `commit_grace_ms` (it commits a window
+    /// when its states arrive): such a file loads.
+    #[test]
+    fn a_file_without_commit_grace_loads() {
+        let text = q01_with(|f| {
+            f.as_object_mut().unwrap().remove("commit_grace_ms");
+        });
+        assert_eq!(parse(&text).expect("loads").views.len(), 1);
     }
 
     #[test]

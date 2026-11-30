@@ -1,7 +1,6 @@
 {
   "planner_wire_version": 16,
   "plan_id": "9189593f8eecfb7152c1ba645054246a",
-  "commit_grace_ms": 8000,
   "backend_reads_raw": {
     "data": false
   },
