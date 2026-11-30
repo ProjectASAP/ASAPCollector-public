@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use asap_precompute_rs::otap::codec::{decode_each, encode_envelopes_to_pdata};
+use asap_precompute_rs::otap::codec::{decode_each, decode_each_scalar, encode_envelopes_to_pdata};
 use asap_precompute_rs::otap::planner_views;
 use asap_precompute_rs::otap::view_executor::ViewExecutor;
 use asap_sketchlib::DdSketch;
@@ -461,11 +461,9 @@ fn stream(batches: u64) -> Vec<MetricsData> {
 }
 
 /// The states the executor emits for [`stream`] (12 s, three windows), as
-/// the OTLP bytes the exporter sends, are the golden bytes: decoding and
-/// series interning may change, the states and their encoding may not. Set
-/// `ASAP_UPDATE_GOLDEN=1` to rewrite the file.
-#[test]
-fn emitted_states_match_the_golden_bytes() {
+/// the OTLP bytes the exporter sends: decoding and series interning may
+/// change, the states and their encoding may not.
+fn emitted_states(in_place: bool) -> Vec<u8> {
     let views = planner_views::load(std::path::Path::new(FIXTURE)).unwrap();
     let mut executor = ViewExecutor::new(&views).unwrap();
     let mut emitted = Vec::new();
@@ -486,10 +484,23 @@ fn emitted_states_match_the_golden_bytes() {
         emitted.extend(bytes.as_bytes());
     };
     for data in stream(12) {
-        decode_each(pdata(data), |obs| executor.observe(obs)).unwrap();
+        if in_place {
+            decode_each_scalar(pdata(data), |point| executor.observe_point(point)).unwrap();
+        } else {
+            decode_each(pdata(data), |obs| executor.observe(obs)).unwrap();
+        }
         take(executor.flush());
     }
     take(executor.drain());
+    emitted
+}
+
+/// [`emitted_states`] are the golden bytes, whether the points are read in
+/// place (as the processor reads them) or as observations. Set
+/// `ASAP_UPDATE_GOLDEN=1` to rewrite the file.
+#[test]
+fn emitted_states_match_the_golden_bytes() {
+    let emitted = emitted_states(true);
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/golden/collector-views-states.bin"
@@ -497,6 +508,10 @@ fn emitted_states_match_the_golden_bytes() {
     if std::env::var_os("ASAP_UPDATE_GOLDEN").is_some() {
         std::fs::write(path, &emitted).unwrap();
     }
+    assert!(
+        emitted == emitted_states(false),
+        "reading points in place changes the states"
+    );
     assert!(emitted.len() > 10_000, "states of three windows");
     assert!(
         emitted == std::fs::read(path).unwrap(),
