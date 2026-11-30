@@ -349,9 +349,18 @@ OTAP structure, not the `sketch.*` carrier above:
 
 | Tier | Raw sample | Collector view state |
 |---|---|---|
-| Schema (Metric) | name, type, unit, description | name `<metric>.asap_view.<node_id>`, type Summary, the source metric's unit and description, `Metric.metadata`: `asap.plan_id` (string), `asap.node_id` (int), `asap.view_state_key` (the planner's `ViewStateKey`, JSON) |
+| Schema (Metric) | name, type, unit, description | name `<metric>.asap_view.<node_id>`, type Summary, the source metric's unit and description, `Metric.metadata`: `asap.plan_id` (string), `asap.node_id` (int), `asap.view_state_key` (the planner's `ViewStateKey`, JSON), `asap.producer_epoch` (the collector instance, a random u64 as decimal text) |
 | Dictionary | Resource, Scope and point attributes | the same, as received (no `sketch.*` Resource attributes, no `sketch.series_id`) |
-| Record | `time_unix_nano` + value | Summary point: window `(start_time_unix_nano, time_unix_nano]`, `count`, point attribute `sketch.envelope` (ASAPv1) |
+| Record | `time_unix_nano` + value | Summary point: window `(start_time_unix_nano, time_unix_nano]`, `count`, point attributes `sketch.envelope` (ASAPv1), `asap.sequence` (int), `asap.state_kind` (`"full"` or `"delta"`), `asap.base_sequence` (int, deltas only) |
+
+A view state's lineage is the records one collector instance (its producer
+epoch) sends for one (view, series, window): a full with sequence 0, then
+deltas `n ≥ 1` on base `n − 1`, each the state of the samples folded since
+the previous record (an open-window emission with the processor's
+`open_window_emit_interval_ms`, the close, a correction). ASAPQuery-backend
+merges a delta only onto its exact base and drops duplicates by
+`(epoch, sequence)`; its `docs/design/collector-sketch-ingest.md` (section 8)
+defines the receiver rules.
 
 The sketch type of a view state is read from θ in its view state key. OTAP
 Arrow keeps the metadata in its metric attribute table, and the OTAP to OTLP

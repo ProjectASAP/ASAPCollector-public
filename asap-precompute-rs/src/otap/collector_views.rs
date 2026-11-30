@@ -17,16 +17,33 @@
 //! shutdown) as the window's own state is; ASAPQuery-backend merges it into
 //! the committed window.
 //!
+//! With `open_window_emit_interval_ms`, every interval (checked on the idle
+//! timer) each open window's samples since its last emission are also sent,
+//! so ASAPQuery-backend answers the open window with a fresh partial state.
+//!
+//! Every state carries its lineage (ASAPQuery-backend's
+//! `docs/design/collector-sketch-ingest.md`, section 8): the processor's
+//! producer epoch, drawn at start, as the metric's `asap.producer_epoch`
+//! metadata, and the point's `asap.sequence`, `asap.state_kind` and
+//! `asap.base_sequence`. A window's first emission for a series is a full
+//! (sequence 0); every later one (an open-window emission, the close, a
+//! correction) is a delta on the one before: the state of the samples since,
+//! which the backend merges. A restarted collector has a new epoch, so its
+//! lineages start again with a full.
+//!
 //! Per view (registration attribute `view`, its output metric) it reports
 //! the counters of metric set `processor.collector_views`: samples folded
 //! into the view's windows or corrections, samples dropped late beyond the
 //! view's retention and rejected (a value the sketch refuses), and window
-//! and correction states emitted.
+//! and correction states emitted, and states sent as deltas.
 //!
 //! ```yaml
 //! collector_views:
 //!   type: urn:asap:processor:collector_views
-//!   config: {planner_views: /etc/asap/collector-views.json}
+//!   config:
+//!     planner_views: /etc/asap/collector-views.json
+//!     # optional; absent: windows are emitted at their close only
+//!     open_window_emit_interval_ms: 1000
 //! ```
 
 use std::path::PathBuf;
@@ -67,6 +84,11 @@ pub const COLLECTOR_VIEWS_URN: &str = "urn:asap:processor:collector_views";
 pub struct CollectorViewsConfig {
     /// The control plane's `collector-views.json`.
     pub planner_views: PathBuf,
+    /// Also emit every open window's new samples this often (ms), as deltas
+    /// after its first emission, so ASAPQuery-backend answers open windows
+    /// with fresh partial states. Absent: a window is emitted at its close.
+    #[serde(default)]
+    pub open_window_emit_interval_ms: Option<u64>,
 }
 
 /// The idle timer's period: a second, or the narrowest window if narrower.
@@ -105,12 +127,20 @@ struct ViewMetrics {
     /// Correction states (a closed window's late samples) sent downstream.
     #[metric(name = "states.correction", unit = "{state}")]
     states_correction: Counter<u64>,
+    /// States sent as deltas (sequence ≥ 1 of their lineage): open-window
+    /// emissions after the first, closes after one, and corrections.
+    #[metric(name = "states.delta", unit = "{state}")]
+    states_delta: Counter<u64>,
 }
 
 struct CollectorViews {
     executor: ViewExecutor,
     timer_period: Duration,
     timer_started: bool,
+    /// `open_window_emit_interval_ms`, and when open windows were last
+    /// emitted.
+    open_window_emit_interval: Option<Duration>,
+    open_windows_emitted_at: std::time::Instant,
     /// Per view, in `collector-views.json` order: its node id, its metrics,
     /// and the executor's counts as last reported.
     node_ids: Vec<u64>,
@@ -148,6 +178,9 @@ impl CollectorViews {
                             self.metrics[i].states_emitted.inc();
                         } else {
                             self.metrics[i].states_correction.inc();
+                        }
+                        if state.lineage.is_some_and(|l| l.sequence > 0) {
+                            self.metrics[i].states_delta.inc();
                         }
                     }
                 }
@@ -190,7 +223,15 @@ impl local::Processor<OtapPdata> for CollectorViews {
             }
             Message::Control(NodeControlMsg::TimerTick { .. }) => {
                 let closed = self.executor.close_idle(tumbling_idle_close_now_ms());
-                self.emit(closed, effects).await
+                self.emit(closed, effects).await?;
+                match self.open_window_emit_interval {
+                    Some(interval) if self.open_windows_emitted_at.elapsed() >= interval => {
+                        self.open_windows_emitted_at = std::time::Instant::now();
+                        let open = self.executor.emit_open();
+                        self.emit(open, effects).await
+                    }
+                    _ => Ok(()),
+                }
             }
             Message::Control(NodeControlMsg::Shutdown { .. }) => {
                 let closed = self.executor.drain();
@@ -246,10 +287,20 @@ fn create(
             )
         })
         .collect();
+    if config.open_window_emit_interval_ms == Some(0) {
+        return Err("open_window_emit_interval_ms must be positive".into());
+    }
+    let open_window_emit_interval = config
+        .open_window_emit_interval_ms
+        .map(Duration::from_millis);
     Ok(CollectorViews {
         executor,
-        timer_period: narrowest.min(MAX_TIMER_PERIOD),
+        timer_period: open_window_emit_interval
+            .map_or(narrowest, |interval| narrowest.min(interval))
+            .min(MAX_TIMER_PERIOD),
         timer_started: false,
+        open_window_emit_interval,
+        open_windows_emitted_at: std::time::Instant::now(),
         node_ids: views.views.iter().map(|v| v.identity.node_id).collect(),
         metrics,
         reported: vec![ViewCounts::default(); views.views.len()],
@@ -429,6 +480,7 @@ pub(crate) mod tests {
             ("samples.rejected", 1),
             ("states.emitted", 4),
             ("states.correction", 1),
+            ("states.delta", 1),
         ]
         .into_iter()
         .map(|(name, value)| ((view.clone(), name.to_string()), value))

@@ -17,6 +17,7 @@ use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
 use otel_arrow_dfe_config::pipeline::PipelineConfig;
 use otel_arrow_dfe_config::policy::{ChannelCapacityPolicy, TelemetryPolicy};
+use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::{DeployedPipelineKey, PipelineGroupId, PipelineId};
 use otel_arrow_dfe_engine::capability::registry::Capabilities;
 use otel_arrow_dfe_engine::config::{ExporterConfig, ReceiverConfig};
@@ -461,14 +462,19 @@ fn stream(batches: u64) -> Vec<MetricsData> {
 }
 
 /// The states the executor emits for [`stream`] (12 s, three windows), as
-/// the OTLP bytes the exporter sends, are the golden bytes: decoding and
-/// series interning may change, the states and their encoding may not. Set
-/// `ASAP_UPDATE_GOLDEN=1` to rewrite the file.
+/// the OTLP bytes the exporter sends, are the golden bytes apart from their
+/// lineage: with open-window emission off, every state is its window's
+/// full (sequence 0), and removing `asap.producer_epoch` from each metric's
+/// metadata and `asap.sequence` / `asap.state_kind` from each point leaves
+/// exactly the message the golden file holds (the file predates lineages and
+/// is unchanged). Decoding and series interning may change, the states and
+/// their encoding may not. Set `ASAP_UPDATE_GOLDEN=1` to rewrite the file
+/// from the stripped messages.
 #[test]
 fn emitted_states_match_the_golden_bytes() {
     let views = planner_views::load(std::path::Path::new(FIXTURE)).unwrap();
-    let mut executor = ViewExecutor::new(&views).unwrap();
-    let mut emitted = Vec::new();
+    let mut executor = ViewExecutor::with_epoch(&views, 42).unwrap();
+    let mut emitted: Vec<MetricsData> = Vec::new();
     let mut take = |closed: asap_precompute_rs::otap::view_executor::Closed| {
         assert!(closed.failures.is_empty(), "{:?}", closed.failures);
         assert!(
@@ -478,12 +484,9 @@ fn emitted_states_match_the_golden_bytes() {
         if closed.states.is_empty() {
             return;
         }
-        let (_, payload) = encode_envelopes_to_pdata(&closed.states)
-            .unwrap()
-            .into_parts();
-        let bytes: OtlpProtoBytes = payload.try_into_with_default().unwrap();
-        emitted.extend((bytes.as_bytes().len() as u32).to_le_bytes());
-        emitted.extend(bytes.as_bytes());
+        let mut data = otlp(encode_envelopes_to_pdata(&closed.states).unwrap());
+        strip_full_lineage(&mut data, 42);
+        emitted.push(data);
     };
     for data in stream(12) {
         decode_each(pdata(data), |obs| executor.observe(obs)).unwrap();
@@ -495,11 +498,82 @@ fn emitted_states_match_the_golden_bytes() {
         "/tests/golden/collector-views-states.bin"
     );
     if std::env::var_os("ASAP_UPDATE_GOLDEN").is_some() {
-        std::fs::write(path, &emitted).unwrap();
+        let mut bytes = Vec::new();
+        for data in &emitted {
+            let otlp: OtlpProtoBytes =
+                OtapPayload::try_from(OtlpProtoMessage::Metrics(data.clone()))
+                    .unwrap()
+                    .try_into_with_default()
+                    .unwrap();
+            bytes.extend((otlp.as_bytes().len() as u32).to_le_bytes());
+            bytes.extend(otlp.as_bytes());
+        }
+        std::fs::write(path, &bytes).unwrap();
     }
-    assert!(emitted.len() > 10_000, "states of three windows");
+    let golden = std::fs::read(path).unwrap();
+    assert!(golden.len() > 10_000, "states of three windows");
+    let mut rest = golden.as_slice();
+    let mut expected = Vec::new();
+    while !rest.is_empty() {
+        let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let bytes = OtlpProtoBytes::new_from_bytes(SignalType::Metrics, rest[4..4 + len].to_vec());
+        let OtlpProtoMessage::Metrics(data) = OtlpProtoMessage::try_from(bytes).unwrap() else {
+            panic!("metrics");
+        };
+        expected.push(data);
+        rest = &rest[4 + len..];
+    }
     assert!(
-        emitted == std::fs::read(path).unwrap(),
-        "the emitted states differ from {path}"
+        emitted == expected,
+        "the emitted states, less their lineage, differ from {path}"
     );
+}
+
+/// Removes the lineage of `data`'s collector view states, checking that each
+/// is a full of epoch `epoch`: the metric's `asap.producer_epoch` metadata
+/// and the point's `asap.sequence` (0) and `asap.state_kind` (`"full"`).
+fn strip_full_lineage(data: &mut MetricsData, epoch: u64) {
+    let text = |kv: &KeyValue| match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+        Some(AnyValueKind::StringValue(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let int = |kv: &KeyValue| match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+        Some(AnyValueKind::IntValue(v)) => Some(*v),
+        _ => None,
+    };
+    for metric in data
+        .resource_metrics
+        .iter_mut()
+        .flat_map(|r| &mut r.scope_metrics)
+        .flat_map(|s| &mut s.metrics)
+    {
+        let before = metric.metadata.len();
+        metric.metadata.retain(|kv| {
+            if kv.key != "asap.producer_epoch" {
+                return true;
+            }
+            assert_eq!(text(kv), Some(epoch.to_string()));
+            false
+        });
+        assert_eq!(before, metric.metadata.len() + 1, "one producer epoch");
+        let Some(Data::Summary(summary)) = &mut metric.data else {
+            panic!("a collector view's state is a Summary point");
+        };
+        for point in &mut summary.data_points {
+            let before = point.attributes.len();
+            point.attributes.retain(|kv| match kv.key.as_str() {
+                "asap.sequence" => {
+                    assert_eq!(int(kv), Some(0), "a full");
+                    false
+                }
+                "asap.state_kind" => {
+                    assert_eq!(text(kv).as_deref(), Some("full"));
+                    false
+                }
+                "asap.base_sequence" => panic!("a full has no base"),
+                _ => true,
+            });
+            assert_eq!(before, point.attributes.len() + 2);
+        }
+    }
 }

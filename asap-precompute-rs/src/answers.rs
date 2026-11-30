@@ -64,6 +64,7 @@ pub fn gauge(
         count: template.count,
         aggregation_temporality: 0,
         value,
+        lineage: None,
     }
 }
 
