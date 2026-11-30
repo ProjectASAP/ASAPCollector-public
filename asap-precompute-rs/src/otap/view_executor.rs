@@ -144,8 +144,9 @@ pub struct Closed {
 
 /// One source metric: its series and the run groups reading it.
 struct SourceMetric {
-    /// Series key (`write_series_key` of resource, then point attributes)
-    /// to series id.
+    /// Series key (`write_series_key` of resource, then point attributes:
+    /// Prometheus' label-set text, so values holding `;`, `=` or quotes
+    /// never merge two series) to series id.
     ids: HashMap<String, u32, ahash::RandomState>,
     /// [`ScalarPoint::identity`] to series id: each attribute order a
     /// series' points arrived in.
