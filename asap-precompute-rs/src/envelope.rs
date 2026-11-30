@@ -90,8 +90,8 @@ impl SketchType {
 /// from 0. Record 0 is a full state (the samples folded into the window when
 /// it was sent); record `n ≥ 1` is a delta on record `n − 1` (the state of the
 /// samples folded since). The OTAP codec writes the epoch as the metric's
-/// `asap.producer_epoch` metadata and the rest as the point's
-/// `asap.sequence`, `asap.state_kind` and `asap.base_sequence` attributes.
+/// `asap.producer_epoch` metadata and the sequence in the lineage frame
+/// around the state's ASAPv1 bytes in `sketch.envelope` ([`Lineage::frame`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Lineage {
     /// The collector instance: a random number drawn at start.
@@ -100,21 +100,116 @@ pub struct Lineage {
     pub sequence: u64,
 }
 
+/// The first byte of a version 1 lineage frame. The high nibble `0xA` marks
+/// a lineage frame and the low one is its version; an ASAPv1 envelope starts
+/// with `b'A'` (`0x41`), so a bare one is never taken for a frame.
+pub const LINEAGE_FRAME_V1: u8 = 0xA1;
+/// The flags byte's bit of a delta; the other bits are 0.
+const LINEAGE_FRAME_DELTA: u8 = 0x01;
+
 impl Lineage {
     /// A delta's base sequence; `None` for a full.
     pub fn base_sequence(&self) -> Option<u64> {
         self.sequence.checked_sub(1)
     }
 
-    /// Not implemented yet: `asapv1` as is.
+    /// `asapv1` behind this record's lineage frame, the bytes of its
+    /// `sketch.envelope`:
+    ///
+    /// ```text
+    /// [ 0xA1 | flags:u8 (bit 0: delta) | sequence:uleb128
+    ///        | base_sequence:uleb128 (deltas only) | ASAPv1 bytes ]
+    /// ```
+    ///
+    /// A full is 3 bytes longer than its ASAPv1 bytes (`A1 00 00`); a delta
+    /// below sequence 128 is 4 longer. The epoch is not in the frame: it is
+    /// the metric's, shared by all of its points.
     pub fn frame(&self, asapv1: &[u8]) -> Vec<u8> {
-        asapv1.to_vec()
+        let mut framed = Vec::with_capacity(asapv1.len() + 2 + 2 * 10);
+        framed.push(LINEAGE_FRAME_V1);
+        match self.base_sequence() {
+            None => {
+                framed.push(0);
+                push_uleb128(&mut framed, self.sequence);
+            }
+            Some(base) => {
+                framed.push(LINEAGE_FRAME_DELTA);
+                push_uleb128(&mut framed, self.sequence);
+                push_uleb128(&mut framed, base);
+            }
+        }
+        framed.extend_from_slice(asapv1);
+        framed
     }
 
-    /// Not implemented yet.
-    pub fn unframe(_bytes: &[u8]) -> Result<(u64, &[u8]), String> {
-        Err("lineage frames are not implemented yet".into())
+    /// The sequence of a framed state ([`Self::frame`]) and its ASAPv1
+    /// bytes. Errs, saying why, for bytes that are no version 1 frame (a
+    /// bare ASAPv1 envelope from a collector without lineage frames, or
+    /// another frame version), with unknown flags, or whose kind disagrees
+    /// with its sequence and base (a full is sequence 0, a delta `n ≥ 1` has
+    /// base `n − 1`).
+    pub fn unframe(bytes: &[u8]) -> Result<(u64, &[u8]), String> {
+        match bytes.first() {
+            Some(&LINEAGE_FRAME_V1) => {}
+            Some(_) if bytes.starts_with(b"ASAPv1") => {
+                return Err("a bare ASAPv1 state without a lineage frame".into())
+            }
+            Some(&first) if first >> 4 == 0xA => {
+                return Err(format!(
+                    "lineage frame version {}; this reader reads version 1",
+                    first & 0x0F
+                ))
+            }
+            _ => return Err("not a lineage frame".into()),
+        }
+        let flags = *bytes.get(1).ok_or("a truncated lineage frame")?;
+        if flags & !LINEAGE_FRAME_DELTA != 0 {
+            return Err(format!("unknown lineage frame flags {flags:#04x}"));
+        }
+        let mut rest = &bytes[2..];
+        let sequence = read_uleb128(&mut rest)?;
+        if flags & LINEAGE_FRAME_DELTA == 0 {
+            if sequence != 0 {
+                return Err(format!("a full has sequence {sequence}, not 0"));
+            }
+        } else {
+            let base = read_uleb128(&mut rest)?;
+            if sequence == 0 || base != sequence - 1 {
+                return Err(format!(
+                    "a delta of sequence {sequence} has base {base}, not its sequence − 1"
+                ));
+            }
+        }
+        Ok((sequence, rest))
     }
+}
+
+fn push_uleb128(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn read_uleb128(bytes: &mut &[u8]) -> Result<u64, String> {
+    let mut value = 0u64;
+    for (i, &byte) in bytes.iter().enumerate().take(10) {
+        let bits = u64::from(byte & 0x7F);
+        if i == 9 && bits > 1 {
+            return Err("a lineage frame varint overflows u64".into());
+        }
+        value |= bits << (7 * i);
+        if byte & 0x80 == 0 {
+            *bytes = &bytes[i + 1..];
+            return Ok(value);
+        }
+    }
+    Err("a truncated lineage frame varint".into())
 }
 
 /// One emitted sketch (or scalar estimate) plus its runtime metadata.

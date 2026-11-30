@@ -351,7 +351,7 @@ OTAP structure, not the `sketch.*` carrier above:
 |---|---|---|
 | Schema (Metric) | name, type, unit, description | name `<metric>.asap_view.<node_id>`, type Summary, the source metric's unit and description, `Metric.metadata`: `asap.plan_id` (string), `asap.node_id` (int), `asap.view_state_key` (the planner's `ViewStateKey`, JSON), `asap.producer_epoch` (the collector instance, a random u64 as decimal text) |
 | Dictionary | Resource, Scope and point attributes | the same, as received (no `sketch.*` Resource attributes, no `sketch.series_id`) |
-| Record | `time_unix_nano` + value | Summary point: window `(start_time_unix_nano, time_unix_nano]`, `count`, point attributes `sketch.envelope` (ASAPv1), `asap.sequence` (int), `asap.state_kind` (`"full"` or `"delta"`), `asap.base_sequence` (int, deltas only) |
+| Record | `time_unix_nano` + value | Summary point: window `(start_time_unix_nano, time_unix_nano]`, `count`, point attribute `sketch.envelope`: the state's ASAPv1 bytes behind its lineage frame (below) |
 
 A view state's lineage is the records one collector instance (its producer
 epoch) sends for one (view, series, window): a full with sequence 0, then
@@ -361,6 +361,22 @@ the previous record (an open-window emission with the processor's
 merges a delta only onto its exact base and drops duplicates by
 `(epoch, sequence)`; its `docs/design/collector-sketch-ingest.md` (section 8)
 defines the receiver rules.
+
+The sequence and kind travel in a binary lineage frame in front of the
+state's ASAPv1 bytes in `sketch.envelope` (`envelope::Lineage::frame`):
+
+```text
+[ 0xA1 | flags:u8 (bit 0: delta) | sequence:uleb128
+       | base_sequence:uleb128 (deltas only) | ASAPv1 bytes ]
+```
+
+`0xA1` is the frame's marker (`0xA`) and version (1). A full adds 3 bytes
+(`A1 00 00`), a delta below sequence 128 adds 4. A reader refuses a bare
+ASAPv1 state under a metric with `asap.producer_epoch` (a collector from
+before the frame), another frame version, unknown flags, and a kind that
+disagrees with its sequence and base. The epoch stays metric metadata: it is
+the same for every point of the metric, so it is sent once per metric
+instead of once per state.
 
 The sketch type of a view state is read from θ in its view state key. OTAP
 Arrow keeps the metadata in its metric attribute table, and the OTAP to OTLP
