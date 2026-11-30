@@ -180,7 +180,7 @@ mod tests {
             observer.observe(&mut sketch, &obs).expect("observe");
         }
         let attr_key = attributes_key(&labels, &[]);
-        assert_eq!(attr_key, "path=/api;");
+        assert_eq!(attr_key, r#"{path="/api"}"#);
         let counted = sketch.estimate_count(attr_key.as_bytes());
         assert!(counted >= (n as f64) * 0.5, "counted={counted}");
         assert!(sketch.estimate_count(b"events_per_path").abs() < counted);

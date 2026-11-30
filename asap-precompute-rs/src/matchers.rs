@@ -336,11 +336,73 @@ mod tests {
     fn sorted_fast_path_writes_the_same_key_as_the_sorted_walk() {
         let sorted = vec![KeyValue::new("a", "1"), KeyValue::new("b", "2")];
         let unsorted = vec![KeyValue::new("b", "2"), KeyValue::new("a", "1")];
-        assert_eq!(attributes_key(&sorted, &[]), "a=1;b=2;");
-        assert_eq!(attributes_key(&unsorted, &[]), "a=1;b=2;");
+        assert_eq!(attributes_key(&sorted, &[]), r#"{a="1", b="2"}"#);
+        assert_eq!(attributes_key(&unsorted, &[]), r#"{a="1", b="2"}"#);
         let mut buf = "stale".to_string();
         write_series_key(&mut buf, 7, &sorted, &unsorted, &[]);
         assert_eq!(buf, series_key(7, &sorted, &unsorted, &[]));
+    }
+
+    /// The label-set key is Prometheus' `Labels.String()`: the vectors were
+    /// printed by Go's `strconv.Quote` and the legacy label-name rule, as
+    /// `model/labels` writes them.
+    #[test]
+    fn attributes_key_is_prometheus_labels_string() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/golden/series-keys.json")).unwrap();
+        for vector in vectors {
+            let labels: Vec<KeyValue> = vector["labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pair| KeyValue::new(pair[0].as_str().unwrap(), pair[1].as_str().unwrap()))
+                .collect();
+            let want = vector["key"].as_str().unwrap();
+            assert_eq!(attributes_key(&labels, &[]), want, "{labels:?}");
+            let names: Vec<String> = labels.iter().map(|kv| kv.key.clone()).collect();
+            let mut by = names.clone();
+            by.sort();
+            assert_eq!(attributes_key(&labels, &by), want, "aggregate_by {by:?}");
+        }
+    }
+
+    /// Label sets that differ only in where a value ends are different keys:
+    /// `a=b, c=d` is not `a="b;c=d"`, and neither forges the other's quotes.
+    #[test]
+    fn values_holding_separators_are_different_keys() {
+        let sets: [&[(&str, &str)]; 7] = [
+            &[("a", "b"), ("c", "d")],
+            &[("a", "b;c=d")],
+            &[("a", "b;c=d;")],
+            &[("a", "b"), ("c", "d;")],
+            &[("a", r#"b", c="d"#)],
+            &[("a", r#"b\"#), ("c", "d")],
+            &[("a=b", ""), ("c", "d")],
+        ];
+        let keys: std::collections::BTreeSet<String> = sets
+            .iter()
+            .map(|set| {
+                let labels: Vec<KeyValue> =
+                    set.iter().map(|(k, v)| KeyValue::new(*k, *v)).collect();
+                series_key(0, &[], &labels, &[])
+            })
+            .collect();
+        assert_eq!(keys.len(), sets.len(), "{keys:#?}");
+        // Nor does a value move a label across the resource boundary.
+        let a = [KeyValue::new("a", "b")];
+        assert_ne!(series_key(0, &a, &[], &[]), series_key(0, &[], &a, &[]));
+    }
+
+    /// Prometheus quotes non-printable runes too (`strconv.Quote`); the key
+    /// escapes only the C0 and C1 controls, DEL, `"` and `\`, and writes
+    /// other runes as they are, which keeps it unambiguous.
+    #[test]
+    fn non_ascii_runes_other_than_controls_are_written_as_is() {
+        let labels = [KeyValue::new("v", "a\u{a0}b\u{200b}c\u{85}")];
+        assert_eq!(
+            attributes_key(&labels, &[]),
+            "{v=\"a\u{a0}b\u{200b}c\\u0085\"}"
+        );
     }
 
     #[test]
