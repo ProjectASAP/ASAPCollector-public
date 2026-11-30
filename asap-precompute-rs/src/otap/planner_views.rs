@@ -80,8 +80,8 @@ pub struct CollectorViewsFile {
 /// of the collector must build, one state per series.
 ///
 /// Example (q01): `source_metric: "data"`, `scan_node: 0`, `sketch:
-/// DDSketch`, `tumbling_window_width_ms: 5000`, `output_metric_name:
-/// "data.asap_view.1"`.
+/// DDSketch`, `tumbling_window_width_ms: 5000`, `retention_ms: 60000`,
+/// `output_metric_name: "data.asap_view.1"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectorView {
     /// The identity stamped on each of its states.
@@ -96,6 +96,10 @@ pub struct CollectorView {
     pub sketch: SketchAlgorithm,
     /// The chain's tumbling window width, positive.
     pub tumbling_window_width_ms: u64,
+    /// The view node's `retention_ms`: how far back from the newest window
+    /// the backend keeps the view's states, so how old a window a
+    /// correction state may still be merged into.
+    pub retention_ms: u64,
 }
 
 /// A loaded and checked `collector-views.json`.
@@ -219,7 +223,13 @@ pub fn parse(text: &str) -> Result<PlannerViews, PlannerViewsError> {
                 node_id: output as u64,
                 view_state_key: serde_json::to_string(view.view_state_key())?,
             };
-            leaf_view(&nodes, nodes[&output], &capabilities, identity)
+            leaf_view(
+                &nodes,
+                nodes[&output],
+                &capabilities,
+                identity,
+                view.retention_ms(),
+            )
         })
         .collect::<Result<_, _>>()?;
     Ok(PlannerViews {
@@ -236,6 +246,7 @@ fn leaf_view(
     chain: &PhysicalASAPDAGNode,
     capabilities: &CollectorCapabilities,
     identity: ViewIdentity,
+    retention_ms: u64,
 ) -> Result<CollectorView, PlannerViewsError> {
     let id = chain.id;
     let operator = operator_capability(chain, capabilities)?;
@@ -340,6 +351,7 @@ fn leaf_view(
         scan_node,
         sketch,
         tumbling_window_width_ms: *tumbling_window_width_ms,
+        retention_ms,
     })
 }
 
@@ -617,6 +629,7 @@ mod tests {
         assert_eq!(view.output_metric_name, "data.asap_view.1");
         assert_eq!(view.sketch, SketchAlgorithm::DDSketch);
         assert_eq!(view.tumbling_window_width_ms, 5000);
+        assert_eq!(view.retention_ms, 60_000);
         assert!(loaded.drops_raw("data"));
         assert!(!loaded.drops_raw("not_in_the_plan"));
     }
