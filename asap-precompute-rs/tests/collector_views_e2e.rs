@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use asap_precompute_rs::envelope::Lineage;
 use asap_precompute_rs::otap::codec::{decode_each, decode_each_scalar, encode_envelopes_to_pdata};
 use asap_precompute_rs::otap::planner_views;
 use asap_precompute_rs::otap::view_executor::ViewExecutor;
@@ -304,14 +305,17 @@ fn attributes(kvs: &[KeyValue]) -> Vec<(String, String)> {
 }
 
 fn envelope(point_attributes: &[KeyValue]) -> Vec<u8> {
-    point_attributes
+    let framed = point_attributes
         .iter()
         .find(|kv| kv.key == "sketch.envelope")
         .and_then(|kv| match kv.value.as_ref()?.value.as_ref()? {
             AnyValueKind::BytesValue(bytes) => Some(bytes.clone()),
             _ => None,
         })
-        .expect("a sketch.envelope")
+        .expect("a sketch.envelope");
+    let (sequence, asapv1) = Lineage::unframe(&framed).expect("a lineage frame");
+    assert_eq!(sequence, 0, "an on-time state is its window's full");
+    asapv1.to_vec()
 }
 
 /// The OTLP received is the OTLP sent: one Summary point per series under
@@ -498,9 +502,9 @@ fn emitted_states(in_place: bool) -> Vec<MetricsData> {
 /// the points are read in place (as the processor reads them) or as
 /// observations: with open-window emission off, every state is its window's
 /// full (sequence 0), and removing `asap.producer_epoch` from each metric's
-/// metadata and `asap.sequence` / `asap.state_kind` from each point leaves
-/// exactly the message the golden file holds (the file predates lineages and
-/// is unchanged). Set `ASAP_UPDATE_GOLDEN=1` to rewrite the file from the
+/// metadata and the full's lineage frame from each point's `sketch.envelope`
+/// leaves exactly the message the golden file holds (the file predates
+/// lineages and is unchanged). Set `ASAP_UPDATE_GOLDEN=1` to rewrite the file from the
 /// stripped messages.
 #[test]
 fn emitted_states_match_the_golden_bytes() {
@@ -547,14 +551,11 @@ fn emitted_states_match_the_golden_bytes() {
 
 /// Removes the lineage of `data`'s collector view states, checking that each
 /// is a full of epoch `epoch`: the metric's `asap.producer_epoch` metadata
-/// and the point's `asap.sequence` (0) and `asap.state_kind` (`"full"`).
+/// and the full's lineage frame (`A1 00 00`) in front of the point's
+/// `sketch.envelope` bytes.
 fn strip_full_lineage(data: &mut MetricsData, epoch: u64) {
     let text = |kv: &KeyValue| match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
         Some(AnyValueKind::StringValue(s)) => Some(s.clone()),
-        _ => None,
-    };
-    let int = |kv: &KeyValue| match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
-        Some(AnyValueKind::IntValue(v)) => Some(*v),
         _ => None,
     };
     for metric in data
@@ -576,20 +577,17 @@ fn strip_full_lineage(data: &mut MetricsData, epoch: u64) {
             panic!("a collector view's state is a Summary point");
         };
         for point in &mut summary.data_points {
-            let before = point.attributes.len();
-            point.attributes.retain(|kv| match kv.key.as_str() {
-                "asap.sequence" => {
-                    assert_eq!(int(kv), Some(0), "a full");
-                    false
-                }
-                "asap.state_kind" => {
-                    assert_eq!(text(kv).as_deref(), Some("full"));
-                    false
-                }
-                "asap.base_sequence" => panic!("a full has no base"),
-                _ => true,
-            });
-            assert_eq!(before, point.attributes.len() + 2);
+            let envelope = point
+                .attributes
+                .iter_mut()
+                .find(|kv| kv.key == "sketch.envelope")
+                .and_then(|kv| kv.value.as_mut())
+                .and_then(|v| v.value.as_mut());
+            let Some(AnyValueKind::BytesValue(bytes)) = envelope else {
+                panic!("a state has sketch.envelope bytes");
+            };
+            assert_eq!(bytes[..3], [0xA1, 0x00, 0x00], "a full's lineage frame");
+            bytes.drain(..3);
         }
     }
 }
