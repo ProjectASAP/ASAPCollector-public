@@ -63,6 +63,7 @@ fn scalar_input(start: i32, end: i32) -> OtapPdata {
             count: 0,
             aggregation_temporality: 0,
             value: f64::from(value),
+            lineage: None,
         })
         .collect::<Vec<_>>();
     encode_envelopes_to_pdata(&observations).expect("encode scalar input")

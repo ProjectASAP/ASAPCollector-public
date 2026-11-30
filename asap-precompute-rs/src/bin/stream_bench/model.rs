@@ -76,6 +76,7 @@ impl Meta {
             count: 0,
             aggregation_temporality: 0,
             value,
+            lineage: None,
         }
     }
 }

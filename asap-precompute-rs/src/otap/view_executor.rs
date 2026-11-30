@@ -46,6 +46,18 @@
 //! ([`ViewExecutor::counts`]). A run that fails anyway loses that window
 //! only ([`Closed::failures`]).
 //!
+//! Emissions and lineages: [`ViewExecutor::emit_open`] seals every open
+//! window's current run without closing the window (a later sample starts a
+//! new run), so a window may be emitted several times: open, at its close,
+//! and in corrections. Each emission holds the samples taken since the
+//! previous one. Per run group, window and series (keyed by a hash of the
+//! series key, which outlives its reusable id) the executor numbers the
+//! emissions 0, 1, 2, … within its producer epoch, kept while the window is
+//! within retention: 0 is a full, every later one a delta on the one before
+//! ([`Lineage`]). For DDSketch a delta is exactly the new samples' bucket
+//! counts; for KLL it is a KLL of the new samples, which merges within the
+//! sketch's rank error.
+//!
 //! Runs execute on one single-threaded [`LocalPool`], driven to a stall after
 //! every batch and every close; nothing here blocks.
 
@@ -81,7 +93,7 @@ use futures::StreamExt;
 
 use super::config::SKETCH_TYPES;
 use super::planner_views::{CollectorView, PlannerViews};
-use crate::envelope::{SketchEnvelope, SketchType, ViewIdentity};
+use crate::envelope::{Lineage, SketchEnvelope, SketchType, ViewIdentity};
 use crate::matchers::write_series_key;
 use crate::observation::{KeyValue, Observation, ObservationValueKind, SourceDescriptor};
 use crate::window::window_end_ms;
@@ -98,6 +110,8 @@ type Row = (u32, u64, f64);
 
 /// The collector views of one installed plan, built on the executor.
 pub struct ViewExecutor {
+    /// This instance's producer epoch, stamped on every state's lineage.
+    epoch: u64,
     compiled: CompiledPhysicalDAG,
     /// The views, by source metric name.
     metrics: HashMap<String, SourceMetric, ahash::RandomState>,
@@ -180,6 +194,13 @@ struct RunGroup {
     windows: BTreeMap<u64, WindowRun>,
     /// Open correction runs of closed windows, by window end (ms).
     corrections: BTreeMap<u64, WindowRun>,
+    /// Per window end (ms) still within retention, per series (by the hash
+    /// of its key, which outlives its reusable id), the sequence of its next
+    /// state. Every view of the group filters series by labels only, so a
+    /// series has a state in every view taking it whenever it has one in
+    /// any: one sequence per (group, series, window) is the sequence of
+    /// each (view, series, window) lineage.
+    sequences: BTreeMap<u64, HashMap<u64, u64>>,
     /// The on-time samples taken since the last flush.
     rows: Vec<Row>,
     /// The late samples within retention taken since the last flush.
@@ -268,6 +289,11 @@ impl ViewExecutor {
     /// outputs by source metric and tumbling width. Fails on a view whose
     /// states the collector cannot encode.
     pub fn new(views: &PlannerViews) -> Result<Self, Error> {
+        Self::with_epoch(views, random_epoch())
+    }
+
+    /// [`Self::new`] with producer epoch `epoch` (tests, and golden bytes).
+    pub fn with_epoch(views: &PlannerViews, epoch: u64) -> Result<Self, Error> {
         let roots: Vec<u64> = views.views.iter().map(|v| v.identity.node_id).collect();
         let compiled = compile(&views.dag, &[], &roots)?;
         let mut metrics: HashMap<String, SourceMetric, ahash::RandomState> = HashMap::default();
@@ -297,6 +323,7 @@ impl ViewExecutor {
             metric.groups[group].add(index, view, &views.dag, &compiled)?;
         }
         Ok(Self {
+            epoch,
             compiled,
             metrics,
             pool: LocalPool::new(),
@@ -356,8 +383,25 @@ impl ViewExecutor {
     pub fn flush(&mut self) -> Closed {
         let mut closed = Closed::default();
         self.send(&mut closed);
-        self.seal(&mut closed, false);
+        self.seal(&mut closed, false, false);
         closed
+    }
+
+    /// Like [`Self::flush`], then emits every open window's samples taken
+    /// since its last emission, leaving the window open: a later sample of
+    /// it starts a new run, emitted at the next emission or the close as a
+    /// delta on this one. The processor calls it every
+    /// `open_window_emit_interval_ms`.
+    pub fn emit_open(&mut self) -> Closed {
+        let mut closed = Closed::default();
+        self.send(&mut closed);
+        self.seal(&mut closed, false, true);
+        closed
+    }
+
+    /// This instance's producer epoch.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Like [`Self::flush`], then closes every window ending before the
@@ -370,7 +414,7 @@ impl ViewExecutor {
             let through = window_end_ms(now_ms, group.width_ms).saturating_sub(group.width_ms);
             group.closed_through_ms = group.closed_through_ms.max(through);
         }
-        self.seal(&mut closed, true);
+        self.seal(&mut closed, true, false);
         closed
     }
 
@@ -384,7 +428,7 @@ impl ViewExecutor {
                 group.closed_through_ms = group.closed_through_ms.max(last);
             }
         }
-        self.seal(&mut closed, true);
+        self.seal(&mut closed, true, false);
         closed
     }
 
@@ -411,10 +455,12 @@ impl ViewExecutor {
         self.pool.run_until_stalled();
     }
 
-    /// Ends the run of every window its group has closed, and with
-    /// `corrections` every correction run, encodes the states, and evicts
-    /// the series no open window or correction run holds.
-    fn seal(&mut self, closed: &mut Closed, corrections: bool) {
+    /// Ends the run of every window its group has closed, with `open` every
+    /// open window's run too (the window stays open), and with
+    /// `corrections` every correction run; encodes the states, each with the
+    /// next sequence of its lineage; and evicts the series no open window or
+    /// correction run holds.
+    fn seal(&mut self, closed: &mut Closed, corrections: bool, open: bool) {
         // (metric, group, window end, run result, is a correction).
         let mut closing = Vec::new();
         for (name, metric) in &mut self.metrics {
@@ -432,6 +478,11 @@ impl ViewExecutor {
                         closing.push((name.clone(), index, end, run.result, false));
                     }
                 }
+                if open {
+                    for (end, run) in std::mem::take(&mut group.windows) {
+                        closing.push((name.clone(), index, end, run.result, false));
+                    }
+                }
                 if corrections {
                     for (end, run) in std::mem::take(&mut group.corrections) {
                         closing.push((name.clone(), index, end, run.result, true));
@@ -444,8 +495,12 @@ impl ViewExecutor {
         }
         self.pool.run_until_stalled();
         for (name, index, end, result, correction) in &closing {
-            let metric = &self.metrics[name];
-            let group = &metric.groups[*index];
+            let metric = self.metrics.get_mut(name).expect("a closing metric");
+            let group = &mut metric.groups[*index];
+            let sequences = group.sequences.entry(*end).or_default();
+            // One sequence per series of this run, shared by its views.
+            let mut of_run: HashMap<u64, u64> = HashMap::new();
+            let epoch = self.epoch;
             let outcome = result
                 .borrow_mut()
                 .take()
@@ -456,6 +511,16 @@ impl ViewExecutor {
                 })
                 .and_then(|outputs| {
                     let mut states = Vec::new();
+                    let mut lineage = |series: &Series| Lineage {
+                        producer_epoch: epoch,
+                        sequence: *of_run
+                            .entry(key_hash(&series.key))
+                            .or_insert_with_key(|hash| {
+                                let next = sequences.entry(*hash).or_insert(0);
+                                *next += 1;
+                                *next - 1
+                            }),
+                    };
                     for (view, batches) in group.views.iter().zip(&outputs) {
                         for batch in batches {
                             encode(
@@ -464,6 +529,7 @@ impl ViewExecutor {
                                 *end,
                                 group.width_ms,
                                 &metric.series,
+                                &mut lineage,
                                 &mut states,
                             )?;
                         }
@@ -481,6 +547,9 @@ impl ViewExecutor {
         for (name, ..) in &closing {
             if let Some(metric) = self.metrics.get_mut(name) {
                 metric.evict_closed_series();
+                for group in &mut metric.groups {
+                    group.forget_past_retention();
+                }
             }
         }
     }
@@ -547,6 +616,7 @@ impl RunGroup {
             closed_through_ms: 0,
             windows: BTreeMap::new(),
             corrections: BTreeMap::new(),
+            sequences: BTreeMap::new(),
             rows: Vec::new(),
             late_rows: Vec::new(),
         }
@@ -642,6 +712,14 @@ impl RunGroup {
     fn retains(&self, ts: u64) -> bool {
         window_end_ms(ts, self.width_ms) + self.retention_ms
             > self.closed_through_ms + self.width_ms
+    }
+
+    /// Forgets the sequences of windows past retention: no correction of
+    /// them is sent any more.
+    fn forget_past_retention(&mut self) {
+        let newest_end = self.closed_through_ms + self.width_ms;
+        self.sequences
+            .retain(|&end, _| end + self.retention_ms > newest_end);
     }
 
     /// Sends the rows taken since the last flush to the runs of their
@@ -899,6 +977,7 @@ fn encode(
     end_ms: u64,
     width_ms: u64,
     series: &[Option<Series>],
+    lineage: &mut impl FnMut(&Series) -> Lineage,
     out: &mut Vec<SketchEnvelope>,
 ) -> Result<(), Error> {
     let fields = &batch.schema().fields;
@@ -936,9 +1015,29 @@ fn encode(
             count,
             aggregation_temporality: DELTA_TEMPORALITY,
             value: 0.0,
+            lineage: Some(lineage(series)),
         });
     }
     Ok(())
+}
+
+/// A stable hash of a series key (SipHash with fixed keys), naming the
+/// series across id reuse.
+fn key_hash(key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A random producer epoch: the process's randomly keyed hasher over the
+/// wall clock and the process id.
+fn random_epoch() -> u64 {
+    use std::hash::BuildHasher;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    std::collections::hash_map::RandomState::new().hash_one((now, std::process::id()))
 }
 
 /// State `index` of `states` as ASAPv1 bytes, and the samples it holds.
@@ -1439,6 +1538,200 @@ mod tests {
                 assert!(error <= 0.0165, "{key:?} q{q}: rank error {error}");
             }
         }
+    }
+
+    /// `samples()` with window T's offset-10 samples held back as in
+    /// [`build_with_late`], through an executor of epoch 7 that also emits
+    /// its open windows after every third flush: every state, open-window
+    /// emissions, closes and corrections alike, by (view, series, window),
+    /// in emission order.
+    fn build_open_with_late(file: &str) -> Map<(u64, String, u64), Vec<SketchEnvelope>> {
+        let (late, on_time): (Vec<Observation>, Vec<Observation>) = samples()
+            .into_iter()
+            .partition(|obs| obs.timestamp_ms == T - 5_000 + 10);
+        let views = super::super::planner_views::parse(file).unwrap();
+        let mut executor = ViewExecutor::with_epoch(&views, 7).unwrap();
+        let mut all = Vec::new();
+        for (i, chunk) in on_time.chunks(7).enumerate() {
+            for obs in chunk {
+                executor.observe(obs);
+            }
+            all.extend(states(executor.flush()));
+            if i % 3 == 2 {
+                all.extend(states(executor.emit_open()));
+            }
+        }
+        for obs in &late {
+            executor.observe(obs);
+        }
+        all.extend(states(executor.flush()));
+        let closed = executor.drain();
+        all.extend(closed.corrections.clone());
+        all.extend(states(closed));
+        let mut by_lineage: Map<(u64, String, u64), Vec<SketchEnvelope>> = Map::new();
+        for state in all {
+            let key = (
+                state.view.as_ref().unwrap().node_id,
+                series_key(&state.resource_labels, &state.labels),
+                state.window_end_ms,
+            );
+            by_lineage.entry(key).or_default().push(state);
+        }
+        for (key, states) in &by_lineage {
+            let sequences: Vec<u64> = states
+                .iter()
+                .map(|s| {
+                    let lineage = s.lineage.expect("a view state has a lineage");
+                    assert_eq!(lineage.producer_epoch, 7);
+                    lineage.sequence
+                })
+                .collect();
+            assert_eq!(
+                sequences,
+                (0..states.len() as u64).collect::<Vec<_>>(),
+                "{key:?}: a full, then deltas in order"
+            );
+        }
+        assert!(
+            by_lineage.values().any(|states| states.len() >= 3),
+            "some windows are emitted open, at close and corrected"
+        );
+        by_lineage
+    }
+
+    /// DDSketch: a window's full and its deltas (open-window emissions, the
+    /// close, a correction) merged in order are byte-for-byte the state the
+    /// same samples give emitted once at close.
+    #[test]
+    fn ddsketch_full_and_deltas_equal_the_at_close_state() {
+        let at_close = by_key(&build(Q01, &samples(), 7))
+            .into_iter()
+            .map(|(key, s)| (key, s.payload.clone()))
+            .collect::<Map<_, _>>();
+        let merged: Map<_, Vec<u8>> = build_open_with_late(Q01)
+            .into_iter()
+            .map(|(key, states)| {
+                let mut sketch = DdSketch::from_asapv1(&states[0].payload).unwrap();
+                for delta in &states[1..] {
+                    sketch
+                        .merge(&DdSketch::from_asapv1(&delta.payload).unwrap())
+                        .unwrap();
+                }
+                (key, sketch.to_asapv1().unwrap())
+            })
+            .collect();
+        assert_eq!(merged, at_close);
+    }
+
+    /// KLL: a window's full and its deltas merged answer every quantile
+    /// within KLL k = 200's rank error (1.65 %) of the at-close state.
+    #[test]
+    fn kll_full_and_deltas_are_within_the_bound_of_the_at_close_state() {
+        use asap_sketchlib::Kll;
+        let file = kll_q01();
+        let at_close = build(&file, &samples(), 7);
+        let at_close = by_key(&at_close);
+        let merged = build_open_with_late(&file);
+        assert_eq!(merged.len(), at_close.len());
+        for (key, states) in &merged {
+            let mut sketch: Kll = Kll::from_asapv1(&states[0].payload).unwrap();
+            for delta in &states[1..] {
+                sketch.merge(&Kll::from_asapv1(&delta.payload).unwrap());
+            }
+            let reference: Kll = Kll::from_asapv1(&at_close[key].payload).unwrap();
+            assert_eq!(sketch.count(), reference.count(), "{key:?}");
+            let n = reference.count() as f64;
+            for q in [0.1, 0.25, 0.5, 0.75, 0.9, 0.99] {
+                let error = (reference.rank(sketch.quantile(q)) as f64
+                    - reference.rank(reference.quantile(q)) as f64)
+                    .abs()
+                    / n;
+                assert!(error <= 0.0165, "{key:?} q{q}: rank error {error}");
+            }
+        }
+    }
+
+    /// Two corrections of one series' window with equal bytes (two late
+    /// samples of equal value, sent at two ticks) are two records: deltas
+    /// 1 on base 0 and 2 on base 1.
+    #[test]
+    fn corrections_with_equal_bytes_have_distinct_sequences() {
+        let views = super::super::planner_views::parse(Q01).unwrap();
+        let mut executor = ViewExecutor::with_epoch(&views, 3).unwrap();
+        executor.observe(&sample(0, T - 3_000, 1.0));
+        executor.observe(&sample(0, T + 2_000, 1.0));
+        let closed = states(executor.flush());
+        assert_eq!(closed.len(), 1, "window T closes");
+        assert_eq!(
+            closed[0].lineage,
+            Some(Lineage {
+                producer_epoch: 3,
+                sequence: 0
+            })
+        );
+        let mut corrections = Vec::new();
+        for _ in 0..2 {
+            executor.observe(&sample(0, T - 1_000, 4.0));
+            executor.flush();
+            // The clock at T: closes no further window, only corrections.
+            let closed = executor.close_idle(T);
+            corrections.extend(closed.corrections);
+        }
+        assert_eq!(corrections.len(), 2);
+        assert_eq!(corrections[0].payload, corrections[1].payload);
+        let lineages: Vec<(u64, Option<u64>)> = corrections
+            .iter()
+            .map(|c| {
+                let l = c.lineage.unwrap();
+                (l.sequence, l.base_sequence())
+            })
+            .collect();
+        assert_eq!(lineages, [(1, Some(0)), (2, Some(1))]);
+    }
+
+    /// A restarted collector (a new executor, so a new epoch) starts its own
+    /// lineage of a window the previous one already emitted: a full, 0.
+    #[test]
+    fn a_restart_starts_each_window_with_a_full_of_a_new_epoch() {
+        let views = super::super::planner_views::parse(Q01).unwrap();
+        let mut before = ViewExecutor::with_epoch(&views, 1).unwrap();
+        before.observe(&sample(0, T - 3_000, 1.0));
+        let first = states(before.emit_open());
+        assert_eq!(first[0].lineage.unwrap().sequence, 0);
+        before.observe(&sample(0, T - 2_000, 2.0));
+        assert_eq!(states(before.emit_open())[0].lineage.unwrap().sequence, 1);
+        let mut after = ViewExecutor::new(&views).unwrap();
+        assert_ne!(after.epoch(), before.epoch());
+        after.observe(&sample(0, T - 1_000, 3.0));
+        let restarted = states(after.drain());
+        assert_eq!(
+            restarted[0].lineage,
+            Some(Lineage {
+                producer_epoch: after.epoch(),
+                sequence: 0
+            })
+        );
+        assert_eq!(restarted[0].window_end_ms, T);
+    }
+
+    /// An open-window emission keeps the window open: its later samples are
+    /// on time and are emitted at its close as a delta on the open one; an
+    /// emission with no new sample sends nothing.
+    #[test]
+    fn open_window_emission_keeps_the_window_open() {
+        let views = super::super::planner_views::parse(Q01).unwrap();
+        let mut executor = ViewExecutor::with_epoch(&views, 5).unwrap();
+        executor.observe(&sample(0, T - 4_000, 1.0));
+        let open = states(executor.emit_open());
+        assert_eq!((open.len(), open[0].count), (1, 1));
+        assert!(states(executor.emit_open()).is_empty(), "nothing new");
+        executor.observe(&sample(0, T - 1_000, 2.0));
+        let closed = executor.drain();
+        assert!(closed.corrections.is_empty(), "on time, not a correction");
+        let closed = states(closed);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].count, 1);
+        assert_eq!(closed[0].lineage.unwrap().sequence, 1);
     }
 
     /// Out of order within an open window is on time. A sample of a window a

@@ -66,6 +66,11 @@ pub struct CollectorViewsFile {
     /// Per metric a `Scan` of the plan reads: whether the backend still
     /// reads its raw samples. `raw_forward` drops the metrics marked `false`.
     pub backend_reads_raw: BTreeMap<String, bool>,
+    /// The collector's declared `window_close_delay_ms`, copied by the
+    /// control plane for ASAPQuery-backend's idle close; the collector
+    /// ignores it.
+    #[serde(default)]
+    pub window_close_delay_ms: Option<u64>,
     /// The collector views: the nodes whose states leave the collector.
     pub outputs: Vec<PhysicalASAPNodeId>,
     /// The collector sub-DAG; `roots = outputs`.
@@ -721,6 +726,14 @@ mod tests {
         let text = q01_with(|f| {
             f.as_object_mut().unwrap().remove("commit_grace_ms");
         });
+        assert_eq!(parse(&text).expect("loads").views.len(), 1);
+    }
+
+    /// ASAPQuery-backend's control plane copies the collector's
+    /// `window_close_delay_ms` into the file: it loads, and is ignored.
+    #[test]
+    fn a_file_with_the_window_close_delay_loads() {
+        let text = q01_with(|f| f["window_close_delay_ms"] = 6000.into());
         assert_eq!(parse(&text).expect("loads").views.len(), 1);
     }
 

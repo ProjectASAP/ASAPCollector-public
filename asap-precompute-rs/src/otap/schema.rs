@@ -31,6 +31,19 @@ pub const META_NODE_ID: &str = "asap.node_id";
 /// Metric metadata of a collector view's state: the planner's
 /// `ViewStateKey`, as JSON (string).
 pub const META_VIEW_STATE_KEY: &str = "asap.view_state_key";
+/// Metric metadata of a collector view's state: the producer epoch, the
+/// sending collector instance's random start id, as decimal text (string).
+pub const META_PRODUCER_EPOCH: &str = "asap.producer_epoch";
+/// A collector view state's place in its lineage, 0 for a full (RECORD, int).
+pub const ATTR_SEQUENCE: &str = "asap.sequence";
+/// `"full"` or `"delta"` (RECORD, string).
+pub const ATTR_STATE_KIND: &str = "asap.state_kind";
+/// A delta's base: its sequence − 1 (RECORD, int; deltas only).
+pub const ATTR_BASE_SEQUENCE: &str = "asap.base_sequence";
+/// [`ATTR_STATE_KIND`] of a full state.
+pub const STATE_KIND_FULL: &str = "full";
+/// [`ATTR_STATE_KIND`] of a delta.
+pub const STATE_KIND_DELTA: &str = "delta";
 /// A collector view's metric is named `<source metric>.asap_view.<node id>`;
 /// names containing it are reserved.
 pub const VIEW_NAME_INFIX: &str = ".asap_view.";
