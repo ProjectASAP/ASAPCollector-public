@@ -70,7 +70,7 @@ use otel_arrow_dfe_telemetry::metrics::MetricSet;
 use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
 use serde::Deserialize;
 
-use super::codec::{decode_each, encode_envelopes_to_pdata};
+use super::codec::{decode_each_scalar, encode_envelopes_to_pdata};
 use super::planner_views::load;
 use super::processor::tumbling_idle_close_now_ms;
 use super::view_executor::{Closed, ViewCounts, ViewExecutor};
@@ -213,7 +213,8 @@ impl local::Processor<OtapPdata> for CollectorViews {
             Message::PData(pdata) => {
                 effects.notify_ack(AckMsg::new(pdata.clone())).await?;
                 let executor = &mut self.executor;
-                if let Err(error) = decode_each(pdata, |obs| executor.observe(obs)) {
+                if let Err(error) = decode_each_scalar(pdata, |point| executor.observe_point(point))
+                {
                     effects
                         .info(&format!("collector_views: dropping input: {error}"))
                         .await;
