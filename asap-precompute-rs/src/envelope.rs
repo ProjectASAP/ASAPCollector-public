@@ -105,6 +105,16 @@ impl Lineage {
     pub fn base_sequence(&self) -> Option<u64> {
         self.sequence.checked_sub(1)
     }
+
+    /// Not implemented yet: `asapv1` as is.
+    pub fn frame(&self, asapv1: &[u8]) -> Vec<u8> {
+        asapv1.to_vec()
+    }
+
+    /// Not implemented yet.
+    pub fn unframe(_bytes: &[u8]) -> Result<(u64, &[u8]), String> {
+        Err("lineage frames are not implemented yet".into())
+    }
 }
 
 /// One emitted sketch (or scalar estimate) plus its runtime metadata.
@@ -216,5 +226,50 @@ mod tests {
         let json = serde_json::to_string(&env).expect("serialize");
         let decoded: SketchEnvelope = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(env, decoded);
+    }
+
+    /// The lineage frame's bytes, pinned: ASAPQuery-backend's decoder holds
+    /// the same vectors.
+    #[test]
+    fn lineage_frames_are_these_bytes_and_round_trip() {
+        let asapv1 = b"ASAPv1\x01rest";
+        let lineage = |sequence| Lineage {
+            producer_epoch: 7,
+            sequence,
+        };
+        let cases: [(u64, &[u8]); 3] = [
+            (0, &[0xA1, 0x00, 0x00]),
+            (1, &[0xA1, 0x01, 0x01, 0x00]),
+            (300, &[0xA1, 0x01, 0xAC, 0x02, 0xAB, 0x02]),
+        ];
+        for (sequence, head) in cases {
+            let framed = lineage(sequence).frame(asapv1);
+            assert_eq!(&framed[..head.len()], head, "sequence {sequence}");
+            assert_eq!(&framed[head.len()..], asapv1);
+            assert_eq!(Lineage::unframe(&framed), Ok((sequence, &asapv1[..])));
+        }
+        let max = lineage(u64::MAX).frame(asapv1);
+        assert_eq!(Lineage::unframe(&max), Ok((u64::MAX, &asapv1[..])));
+    }
+
+    /// Bytes that are no version 1 lineage frame, or whose kind disagrees
+    /// with its sequence and base, are refused, saying why.
+    #[test]
+    fn bad_lineage_frames_are_refused() {
+        let refused = |bytes: &[u8]| Lineage::unframe(bytes).unwrap_err();
+        assert!(refused(b"ASAPv1\x01rest").contains("without a lineage frame"));
+        assert!(refused(&[0xA2, 0x00, 0x00]).contains("version 2"));
+        assert!(refused(&[0x00]).contains("not a lineage frame"));
+        assert!(refused(&[]).contains("not a lineage frame"));
+        assert!(refused(&[0xA1]).contains("truncated"));
+        assert!(refused(&[0xA1, 0x02, 0x00]).contains("flags"));
+        assert!(refused(&[0xA1, 0x00, 0x80]).contains("truncated"));
+        assert!(refused(&[0xA1, 0x00, 0x01]).contains("a full has sequence 1"));
+        assert!(refused(&[0xA1, 0x01, 0x00, 0x00]).contains("base"));
+        assert!(refused(&[0xA1, 0x01, 0x03, 0x01]).contains("base 1"));
+        let overflow = [
+            0xA1, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02,
+        ];
+        assert!(refused(&overflow).contains("overflows"));
     }
 }

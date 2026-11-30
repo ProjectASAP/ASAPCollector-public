@@ -2671,12 +2671,21 @@ mod tests {
                 ("label_0", "l0"),
                 (
                     "sketch.envelope",
-                    &format!("<{} bytes>", state.payload.len())
+                    &format!("<{} bytes>", state.payload.len() + 3)
                 ),
-                ("asap.sequence", "0"),
-                ("asap.state_kind", "full"),
             ])
         );
+        // The state's ASAPv1 bytes behind a full's lineage frame.
+        let envelope = match point.attributes[3]
+            .value
+            .as_ref()
+            .and_then(|v| v.value.as_ref())
+        {
+            Some(Value::BytesValue(bytes)) => bytes,
+            other => panic!("sketch.envelope bytes, got {other:?}"),
+        };
+        assert_eq!(envelope[..3], [0xA1, 0x00, 0x00]);
+        assert_eq!(envelope[3..], state.payload[..]);
         assert_eq!(point.start_time_unix_nano, 1_767_225_595_000_000_000);
         assert_eq!(point.time_unix_nano, 1_767_225_600_000_000_000);
         assert_eq!(point.count, 50);
@@ -2693,8 +2702,8 @@ mod tests {
         assert_eq!(env.labels, state.labels, "the lineage is not a label");
     }
 
-    /// A delta carries `asap.base_sequence` and decodes back to its lineage;
-    /// states of two epochs are two Metric entries (one epoch each).
+    /// A delta's frame carries its sequence and base, and decodes back to its
+    /// lineage; states of two epochs are two Metric entries (one epoch each).
     #[test]
     fn a_delta_round_trips_and_epochs_are_separate_metrics() {
         let full = q01_state(1_767_225_600_000);
@@ -2722,33 +2731,49 @@ mod tests {
         assert_eq!(lineages, [full.lineage, delta.lineage, other_epoch.lineage]);
     }
 
-    /// A lineage whose kind does not match its sequence and base is refused.
+    /// A state whose lineage frame is bad (a kind that does not match its
+    /// sequence and base), a bare ASAPv1 state under a metric with a producer
+    /// epoch (a collector from before the frame), and a framed state under a
+    /// metric without one are refused.
     #[test]
-    fn an_inconsistent_lineage_is_refused_on_decode() {
-        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{
-            any_value, AnyValue, KeyValue,
-        };
+    fn a_bad_or_missing_lineage_frame_is_refused_on_decode() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value::Value;
         use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::metric::Data;
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::Metric;
         use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
-        let pdata = encode_envelopes_to_pdata(&[q01_state(1_767_225_600_000)]).expect("encode");
-        let (_, mut data) = otlp_request(pdata);
-        let Some(Data::Summary(summary)) =
-            &mut data.resource_metrics[0].scope_metrics[0].metrics[0].data
-        else {
-            panic!("a Summary");
+        let state = q01_state(1_767_225_600_000);
+        let refused = |edit: &dyn Fn(&mut Metric)| {
+            let pdata = encode_envelopes_to_pdata(std::slice::from_ref(&state)).expect("encode");
+            let (_, mut data) = otlp_request(pdata);
+            let metric = &mut data.resource_metrics[0].scope_metrics[0].metrics[0];
+            edit(metric);
+            let pdata = OtapPdata::new_todo_context(
+                OtapPayload::try_from(OtlpProtoMessage::Metrics(data)).expect("from OTLP"),
+            );
+            decode_pdata_to_observations(pdata)
+                .expect_err("refused")
+                .to_string()
         };
-        // A "full" of sequence 0 with a base.
-        summary.data_points[0].attributes.push(KeyValue {
-            key: "asap.base_sequence".into(),
-            value: Some(AnyValue {
-                value: Some(any_value::Value::IntValue(0)),
-            }),
-        });
-        let pdata = OtapPdata::new_todo_context(
-            OtapPayload::try_from(OtlpProtoMessage::Metrics(data)).expect("from OTLP"),
-        );
-        let error = decode_pdata_to_observations(pdata).expect_err("refused");
-        assert!(error.to_string().contains("asap.sequence"), "{error}");
+        let set_envelope = |metric: &mut Metric, bytes: Vec<u8>| {
+            let Some(Data::Summary(summary)) = &mut metric.data else {
+                panic!("a Summary");
+            };
+            let attribute = summary.data_points[0]
+                .attributes
+                .iter_mut()
+                .find(|kv| kv.key == "sketch.envelope")
+                .unwrap();
+            attribute.value.as_mut().unwrap().value = Some(Value::BytesValue(bytes));
+        };
+        // A "full" of sequence 0 with a base: the delta flag on sequence 0.
+        let mut full_with_base = vec![0xA1, 0x01, 0x00, 0x00];
+        full_with_base.extend(&state.payload);
+        let error = refused(&|metric| set_envelope(metric, full_with_base.clone()));
+        assert!(error.contains("base"), "{error}");
+        let error = refused(&|metric| set_envelope(metric, state.payload.clone()));
+        assert!(error.contains("without a lineage frame"), "{error}");
+        let error = refused(&|metric| metric.metadata.retain(|kv| kv.key != "asap.producer_epoch"));
+        assert!(error.contains("asap.producer_epoch"), "{error}");
     }
 
     /// Two views over one source metric are two Metric entries, each with its
