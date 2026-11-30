@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use asap_precompute_rs::otap::codec::{decode_each, encode_envelopes_to_pdata};
+use asap_precompute_rs::otap::codec::{decode_each, decode_each_scalar, encode_envelopes_to_pdata};
 use asap_precompute_rs::otap::planner_views;
 use asap_precompute_rs::otap::view_executor::ViewExecutor;
 use asap_sketchlib::DdSketch;
@@ -462,16 +462,10 @@ fn stream(batches: u64) -> Vec<MetricsData> {
 }
 
 /// The states the executor emits for [`stream`] (12 s, three windows), as
-/// the OTLP bytes the exporter sends, are the golden bytes apart from their
-/// lineage: with open-window emission off, every state is its window's
-/// full (sequence 0), and removing `asap.producer_epoch` from each metric's
-/// metadata and `asap.sequence` / `asap.state_kind` from each point leaves
-/// exactly the message the golden file holds (the file predates lineages and
-/// is unchanged). Decoding and series interning may change, the states and
-/// their encoding may not. Set `ASAP_UPDATE_GOLDEN=1` to rewrite the file
-/// from the stripped messages.
-#[test]
-fn emitted_states_match_the_golden_bytes() {
+/// the OTLP messages the exporter sends, less their lineage (see
+/// [`strip_full_lineage`]): decoding and series interning may change, the
+/// states and their encoding may not.
+fn emitted_states(in_place: bool) -> Vec<MetricsData> {
     let views = planner_views::load(std::path::Path::new(FIXTURE)).unwrap();
     let mut executor = ViewExecutor::with_epoch(&views, 42).unwrap();
     let mut emitted: Vec<MetricsData> = Vec::new();
@@ -489,10 +483,28 @@ fn emitted_states_match_the_golden_bytes() {
         emitted.push(data);
     };
     for data in stream(12) {
-        decode_each(pdata(data), |obs| executor.observe(obs)).unwrap();
+        if in_place {
+            decode_each_scalar(pdata(data), |point| executor.observe_point(point)).unwrap();
+        } else {
+            decode_each(pdata(data), |obs| executor.observe(obs)).unwrap();
+        }
         take(executor.flush());
     }
     take(executor.drain());
+    emitted
+}
+
+/// [`emitted_states`] are the golden bytes apart from their lineage, whether
+/// the points are read in place (as the processor reads them) or as
+/// observations: with open-window emission off, every state is its window's
+/// full (sequence 0), and removing `asap.producer_epoch` from each metric's
+/// metadata and `asap.sequence` / `asap.state_kind` from each point leaves
+/// exactly the message the golden file holds (the file predates lineages and
+/// is unchanged). Set `ASAP_UPDATE_GOLDEN=1` to rewrite the file from the
+/// stripped messages.
+#[test]
+fn emitted_states_match_the_golden_bytes() {
+    let emitted = emitted_states(true);
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/golden/collector-views-states.bin"
@@ -510,6 +522,10 @@ fn emitted_states_match_the_golden_bytes() {
         }
         std::fs::write(path, &bytes).unwrap();
     }
+    assert!(
+        emitted == emitted_states(false),
+        "reading points in place changes the states"
+    );
     let golden = std::fs::read(path).unwrap();
     assert!(golden.len() > 10_000, "states of three windows");
     let mut rest = golden.as_slice();

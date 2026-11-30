@@ -91,6 +91,7 @@ use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt;
 use futures::StreamExt;
 
+use super::codec::ScalarPoint;
 use super::config::SKETCH_TYPES;
 use super::planner_views::{CollectorView, PlannerViews};
 use crate::envelope::{Lineage, SketchEnvelope, SketchType, ViewIdentity};
@@ -104,6 +105,14 @@ const RUN_MEMORY_LIMIT_BYTES: usize = 1 << 30;
 
 /// An OTLP delta point's temporality, as `asap_sketches` stamps its states.
 const DELTA_TEMPORALITY: i32 = 1;
+
+/// The hasher of [`SourceMetric::by_identity`]. Unit tests hash every
+/// identity alike, so each lookup there is decided by comparing the bytes, as
+/// a hash collision is.
+#[cfg(not(test))]
+type IdentityHasher = ahash::RandomState;
+#[cfg(test)]
+type IdentityHasher = std::hash::BuildHasherDefault<tests::CollidingHasher>;
 
 /// One sample routed to a run group: (series id, timestamp ms, value).
 type Row = (u32, u64, f64);
@@ -152,6 +161,9 @@ struct SourceMetric {
     /// Series key (`write_series_key` of resource, then point attributes)
     /// to series id.
     ids: HashMap<String, u32, ahash::RandomState>,
+    /// [`ScalarPoint::identity`] to series id: each attribute order a
+    /// series' points arrived in.
+    by_identity: HashMap<Box<[u8]>, u32, IdentityHasher>,
     /// By series id; `None` once evicted, until the id is reused.
     series: Vec<Option<Series>>,
     /// Evicted ids, reused first.
@@ -302,6 +314,7 @@ impl ViewExecutor {
                 .entry(view.source_metric.clone())
                 .or_insert_with(|| SourceMetric {
                     ids: HashMap::default(),
+                    by_identity: HashMap::default(),
                     series: Vec::new(),
                     free_ids: Vec::new(),
                     groups: Vec::new(),
@@ -340,10 +353,32 @@ impl ViewExecutor {
         if obs.value.kind != ObservationValueKind::Float {
             return;
         }
-        let Some(metric) = self.metrics.get_mut(obs.metric.as_str()) else {
+        self.take(&obs.metric, obs.timestamp_ms, obs.value.float, |metric| {
+            metric.intern(obs)
+        });
+    }
+
+    /// [`Self::observe`] of a point read in place
+    /// ([`super::codec::decode_each_scalar`]): a point whose identity was
+    /// seen before finds its series without decoding its labels.
+    pub fn observe_point(&mut self, point: &ScalarPoint<'_>) {
+        self.take(point.metric, point.timestamp_ms, point.value, |metric| {
+            metric.intern_point(point)
+        });
+    }
+
+    /// [`Self::observe`] of a float sample, its series id from `intern`
+    /// (called at most once: when the first group takes the sample).
+    fn take(
+        &mut self,
+        metric: &str,
+        timestamp_ms: u64,
+        value: f64,
+        mut intern: impl FnMut(&mut SourceMetric) -> u32,
+    ) {
+        let Some(metric) = self.metrics.get_mut(metric) else {
             return;
         };
-        let value = obs.value.float;
         let mut id = None;
         for group in 0..metric.groups.len() {
             let run_group = &mut metric.groups[group];
@@ -353,8 +388,8 @@ impl ViewExecutor {
                 }
                 continue;
             }
-            let on_time = run_group.admit(obs.timestamp_ms);
-            if !on_time && !run_group.retains(obs.timestamp_ms) {
+            let on_time = run_group.admit(timestamp_ms);
+            if !on_time && !run_group.retains(timestamp_ms) {
                 for view in &run_group.views {
                     self.counts[view.index].beyond_retention += 1;
                 }
@@ -363,8 +398,8 @@ impl ViewExecutor {
             for view in &run_group.views {
                 self.counts[view.index].folded += 1;
             }
-            let end = window_end_ms(obs.timestamp_ms, run_group.width_ms);
-            let id = *id.get_or_insert_with(|| metric.intern(obs));
+            let end = window_end_ms(timestamp_ms, run_group.width_ms);
+            let id = *id.get_or_insert_with(|| intern(metric));
             let series = metric.series[id as usize].as_mut().expect("interned");
             series.last_window_end_ms = series.last_window_end_ms.max(end);
             let run_group = &mut metric.groups[group];
@@ -373,7 +408,7 @@ impl ViewExecutor {
             } else {
                 &mut run_group.late_rows
             };
-            rows.push((id, obs.timestamp_ms, value));
+            rows.push((id, timestamp_ms, value));
         }
     }
 
@@ -558,7 +593,29 @@ impl ViewExecutor {
 impl SourceMetric {
     /// `obs`'s series id, interning the series on its first point.
     fn intern(&mut self, obs: &Observation) -> u32 {
-        write_series_key(&mut self.key, 0, &obs.resource_labels, &obs.labels, &[]);
+        self.intern_labels(&obs.resource_labels, &obs.labels, &obs.source)
+    }
+
+    /// `point`'s series id: by its identity bytes if seen before (the map
+    /// compares the bytes, so a hash collision is no match), else as
+    /// [`Self::intern`] of its decoded labels, remembering the identity.
+    fn intern_point(&mut self, point: &ScalarPoint<'_>) -> u32 {
+        if let Some(&id) = self.by_identity.get(point.identity) {
+            return id;
+        }
+        let id = self.intern_labels(point.resource_labels, &point.labels(), point.source);
+        self.by_identity.insert(point.identity.into(), id);
+        id
+    }
+
+    /// The series id of these labels, interning the series on first sight.
+    fn intern_labels(
+        &mut self,
+        resource_labels: &[KeyValue],
+        labels: &[KeyValue],
+        source: &Arc<SourceDescriptor>,
+    ) -> u32 {
+        write_series_key(&mut self.key, 0, resource_labels, labels, &[]);
         if let Some(&id) = self.ids.get(self.key.as_str()) {
             return id;
         }
@@ -566,9 +623,9 @@ impl SourceMetric {
         let series = Series {
             key: self.key.clone(),
             identity: id.to_string().into(),
-            resource_labels: obs.resource_labels.clone(),
-            labels: obs.labels.clone(),
-            source: Arc::clone(&obs.source),
+            resource_labels: resource_labels.to_vec(),
+            labels: labels.to_vec(),
+            source: Arc::clone(source),
             last_window_end_ms: 0,
         };
         match self.series.get_mut(id as usize) {
@@ -591,6 +648,7 @@ impl SourceMetric {
             .map(|g| g.closed_through_ms)
             .min()
             .unwrap_or(0);
+        let evicted = self.free_ids.len();
         for (id, slot) in self.series.iter_mut().enumerate() {
             if slot
                 .as_ref()
@@ -600,6 +658,12 @@ impl SourceMetric {
                 self.ids.remove(&series.key);
                 self.free_ids.push(id as u32);
             }
+        }
+        if self.free_ids.len() > evicted {
+            // Before an evicted id is reused.
+            let series = &self.series;
+            self.by_identity
+                .retain(|_, id| series[*id as usize].is_some());
         }
     }
 }
@@ -1084,6 +1148,7 @@ mod tests {
     use asap_executor::sources::InMemoryDataStore;
     use asap_executor::values::Value;
     use asap_sketchlib::DdSketch;
+    use otel_arrow_dfe_otap::pdata::OtapPdata;
     use std::collections::BTreeMap as Map;
 
     const Q01: &str = include_str!("../../tests/fixtures/collector-views/q01/collector-views.json");
@@ -1853,6 +1918,183 @@ mod tests {
             .collect();
         labels.sort();
         assert_eq!(labels, ["l1", "l2"]);
+    }
+
+    /// Hashes everything to 0 (see [`IdentityHasher`]).
+    #[derive(Default)]
+    pub(super) struct CollidingHasher;
+
+    impl std::hash::Hasher for CollidingHasher {
+        fn finish(&self) -> u64 {
+            0
+        }
+
+        fn write(&mut self, _: &[u8]) {}
+    }
+
+    /// `(key, value)` string attributes, in order.
+    type Attributes<'a> = &'a [(&'a str, &'a str)];
+
+    /// One OTLP request of `data`: per point, its Resource attributes, its
+    /// attributes, timestamp (ms) and value.
+    fn request(points: &[(Attributes<'_>, Attributes<'_>, u64, f64)]) -> OtapPdata {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{
+            AnyValue, KeyValue as Attribute,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+            Gauge, Metric, MetricsData, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
+        use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+        use otel_arrow_dfe_pdata::OtapPayload;
+        let attributes = |pairs: &[(&str, &str)]| -> Vec<Attribute> {
+            pairs
+                .iter()
+                .map(|(k, v)| Attribute::new(*k, AnyValue::new_string(*v)))
+                .collect()
+        };
+        let resource_metrics: Vec<ResourceMetrics> = points
+            .iter()
+            .map(|(resource, point, ts, value)| {
+                let point = NumberDataPoint::build()
+                    .time_unix_nano(ts * 1_000_000)
+                    .value_double(*value)
+                    .attributes(attributes(point))
+                    .finish();
+                ResourceMetrics {
+                    resource: Some(Resource {
+                        attributes: attributes(resource),
+                        ..Default::default()
+                    }),
+                    scope_metrics: vec![ScopeMetrics {
+                        metrics: vec![Metric::build()
+                            .name("data")
+                            .data_gauge(Gauge::new(vec![point]))
+                            .finish()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+            })
+            .collect();
+        OtapPdata::new_todo_context(
+            OtapPayload::try_from(OtlpProtoMessage::Metrics(MetricsData::new(
+                resource_metrics,
+            )))
+            .expect("from OTLP"),
+        )
+    }
+
+    /// `pdata` through [`super::super::codec::decode_each_scalar`] and
+    /// [`ViewExecutor::observe_point`].
+    fn decode(executor: &mut ViewExecutor, pdata: OtapPdata) {
+        super::super::codec::decode_each_scalar(pdata, |point| executor.observe_point(point))
+            .expect("decodes");
+    }
+
+    /// Points of equal attributes are one series, whichever request and
+    /// whichever attribute order they arrive in; an id is looked up by the
+    /// point's bytes (every identity hashes alike here).
+    #[test]
+    fn equal_attributes_in_different_requests_are_one_series() {
+        let views = super::super::planner_views::parse(Q01).unwrap();
+        let mut executor = ViewExecutor::new(&views).unwrap();
+        let resource: Attributes<'_> = &[("service.name", "j0")];
+        let ab: Attributes<'_> = &[("region", "r0"), ("label_0", "l0")];
+        let ba: Attributes<'_> = &[("label_0", "l0"), ("region", "r0")];
+        decode(&mut executor, request(&[(resource, ab, T - 3_000, 1.0)]));
+        decode(
+            &mut executor,
+            request(&[
+                (resource, ab, T - 2_000, 2.0),
+                (resource, ba, T - 1_000, 3.0),
+            ]),
+        );
+        decode(&mut executor, request(&[(resource, ba, T - 500, 4.0)]));
+        // Both orders are remembered, for the one series.
+        let metric = &executor.metrics["data"];
+        assert_eq!(metric.series.iter().flatten().count(), 1);
+        assert_eq!(metric.by_identity.len(), 2);
+        assert!(metric.by_identity.values().all(|&id| id == 0));
+        let drained = states(executor.drain());
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].count, 4);
+        // The labels of the series' first point, in its order.
+        assert_eq!(
+            drained[0].labels,
+            [
+                KeyValue::new("region", "r0"),
+                KeyValue::new("label_0", "l0")
+            ]
+        );
+        assert_eq!(
+            drained[0].resource_labels,
+            [KeyValue::new("service.name", "j0")]
+        );
+        assert!(executor.metrics["data"].by_identity.is_empty(), "evicted");
+    }
+
+    /// Attribute sets that differ only in how their bytes split into keys,
+    /// values and sections are distinct series, though every identity
+    /// hashes alike here. (Values holding `;` or `=` are left out: the
+    /// series key itself does not tell `a=b;c=d` from `a="b;c=d"`.)
+    #[test]
+    fn different_attributes_never_share_a_series() {
+        let views = super::super::planner_views::parse(Q01).unwrap();
+        let mut executor = ViewExecutor::new(&views).unwrap();
+        let none: Attributes<'_> = &[];
+        let sets: [(Attributes<'_>, Attributes<'_>); 6] = [
+            (none, &[("ab", "c")]),
+            (none, &[("a", "bc")]),
+            (none, &[("a", "b"), ("c", "d")]),
+            (&[("a", "b")], none),
+            (&[("a", "b")], &[("a", "b")]),
+            (none, &[("a", "b")]),
+        ];
+        let points: Vec<_> = sets
+            .iter()
+            .enumerate()
+            .map(|(i, (resource, point))| (*resource, *point, T - 1_000, 1.0 + i as f64))
+            .collect();
+        // Twice, in two requests: the second finds each by its identity.
+        let mut seen = std::collections::BTreeSet::new();
+        for pdata in [request(&points), request(&points)] {
+            decode(&mut executor, pdata);
+            let metric = &executor.metrics["data"];
+            assert_eq!(metric.series.iter().flatten().count(), sets.len());
+            assert_eq!(metric.by_identity.len(), sets.len());
+            seen.extend(metric.by_identity.values().copied());
+        }
+        assert_eq!(seen.len(), sets.len());
+        let drained = states(executor.drain());
+        assert_eq!(drained.len(), sets.len());
+        assert!(drained.iter().all(|s| s.count == 2), "{drained:?}");
+    }
+
+    /// An evicted series' identity is forgotten with it, so a freed id taken
+    /// by another series is not found under the old identity.
+    #[test]
+    fn evicted_identities_are_forgotten() {
+        let views = super::super::planner_views::parse(Q01).unwrap();
+        let mut executor = ViewExecutor::new(&views).unwrap();
+        let none: Attributes<'_> = &[];
+        let l0: Attributes<'_> = &[("label_0", "l0")];
+        let l1: Attributes<'_> = &[("label_0", "l1")];
+        decode(&mut executor, request(&[(none, l0, T - 1_000, 1.0)]));
+        states(executor.flush());
+        // Series l1 in the next window takes l0's id once l0 is evicted.
+        decode(&mut executor, request(&[(none, l1, T + 1_000, 2.0)]));
+        states(executor.flush());
+        decode(&mut executor, request(&[(none, l0, T + 2_000, 3.0)]));
+        let metric = &executor.metrics["data"];
+        assert_eq!(metric.series.iter().flatten().count(), 2);
+        assert_eq!(metric.by_identity.len(), 2);
+        let mut drained: Vec<(String, u64)> = states(executor.drain())
+            .into_iter()
+            .map(|s| (s.labels[0].value.clone(), s.count))
+            .collect();
+        drained.sort();
+        assert_eq!(drained, [("l0".to_string(), 1), ("l1".to_string(), 1)]);
     }
 
     /// Other metrics, and points that are not float samples, are ignored.
