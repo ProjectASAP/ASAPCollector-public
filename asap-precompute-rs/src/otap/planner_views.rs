@@ -6,7 +6,7 @@
 //!
 //! ```json
 //! {"planner_wire_version": 16, "plan_id": "<PhysicalASAPDAG::plan_id() of the installed plan>",
-//!  "commit_grace_ms": 8000, "backend_reads_raw": {"data": false},
+//!  "backend_reads_raw": {"data": false},
 //!  "outputs": [1], "dag": <PhysicalASAPDAG>}
 //! ```
 //!
@@ -63,10 +63,6 @@ pub struct CollectorViewsFile {
     pub planner_wire_version: u32,
     /// `PhysicalASAPDAG::plan_id()` of the installed plan (not of `dag`).
     pub plan_id: String,
-    /// How long after a window's end the backend commits it: read by the
-    /// data plane, accepted and not kept here.
-    #[allow(dead_code)]
-    commit_grace_ms: serde::de::IgnoredAny,
     /// Per metric a `Scan` of the plan reads: whether the backend still
     /// reads its raw samples. `raw_forward` drops the metrics marked `false`.
     pub backend_reads_raw: BTreeMap<String, bool>,
@@ -80,8 +76,8 @@ pub struct CollectorViewsFile {
 /// of the collector must build, one state per series.
 ///
 /// Example (q01): `source_metric: "data"`, `scan_node: 0`, `sketch:
-/// DDSketch`, `tumbling_window_width_ms: 5000`, `output_metric_name:
-/// "data.asap_view.1"`.
+/// DDSketch`, `tumbling_window_width_ms: 5000`, `retention_ms: 60000`,
+/// `output_metric_name: "data.asap_view.1"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectorView {
     /// The identity stamped on each of its states.
@@ -96,6 +92,10 @@ pub struct CollectorView {
     pub sketch: SketchAlgorithm,
     /// The chain's tumbling window width, positive.
     pub tumbling_window_width_ms: u64,
+    /// The view node's `retention_ms`: how far back from the newest window
+    /// the backend keeps the view's states, so how old a window a
+    /// correction state may still be merged into.
+    pub retention_ms: u64,
 }
 
 /// A loaded and checked `collector-views.json`.
@@ -219,7 +219,13 @@ pub fn parse(text: &str) -> Result<PlannerViews, PlannerViewsError> {
                 node_id: output as u64,
                 view_state_key: serde_json::to_string(view.view_state_key())?,
             };
-            leaf_view(&nodes, nodes[&output], &capabilities, identity)
+            leaf_view(
+                &nodes,
+                nodes[&output],
+                &capabilities,
+                identity,
+                view.retention_ms(),
+            )
         })
         .collect::<Result<_, _>>()?;
     Ok(PlannerViews {
@@ -236,6 +242,7 @@ fn leaf_view(
     chain: &PhysicalASAPDAGNode,
     capabilities: &CollectorCapabilities,
     identity: ViewIdentity,
+    retention_ms: u64,
 ) -> Result<CollectorView, PlannerViewsError> {
     let id = chain.id;
     let operator = operator_capability(chain, capabilities)?;
@@ -340,6 +347,7 @@ fn leaf_view(
         scan_node,
         sketch,
         tumbling_window_width_ms: *tumbling_window_width_ms,
+        retention_ms,
     })
 }
 
@@ -617,6 +625,7 @@ mod tests {
         assert_eq!(view.output_metric_name, "data.asap_view.1");
         assert_eq!(view.sketch, SketchAlgorithm::DDSketch);
         assert_eq!(view.tumbling_window_width_ms, 5000);
+        assert_eq!(view.retention_ms, 60_000);
         assert!(loaded.drops_raw("data"));
         assert!(!loaded.drops_raw("not_in_the_plan"));
     }
@@ -703,6 +712,16 @@ mod tests {
             parse(&text),
             Err(PlannerViewsError::InvalidDag(_))
         ));
+    }
+
+    /// ASAPQuery-backend writes no `commit_grace_ms` (it commits a window
+    /// when its states arrive): such a file loads.
+    #[test]
+    fn a_file_without_commit_grace_loads() {
+        let text = q01_with(|f| {
+            f.as_object_mut().unwrap().remove("commit_grace_ms");
+        });
+        assert_eq!(parse(&text).expect("loads").views.len(), 1);
     }
 
     #[test]

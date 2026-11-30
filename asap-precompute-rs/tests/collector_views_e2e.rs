@@ -471,6 +471,10 @@ fn emitted_states_match_the_golden_bytes() {
     let mut emitted = Vec::new();
     let mut take = |closed: asap_precompute_rs::otap::view_executor::Closed| {
         assert!(closed.failures.is_empty(), "{:?}", closed.failures);
+        assert!(
+            closed.corrections.is_empty(),
+            "on-time data has no late samples"
+        );
         if closed.states.is_empty() {
             return;
         }

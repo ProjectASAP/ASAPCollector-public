@@ -12,12 +12,16 @@
 //! when a later sample of its metric passes it, or on the idle timer once the
 //! wall clock is the processor's idle-close grace past its end, as
 //! `asap_sketches` closes its tumbling windows; shutdown closes every open
-//! window.
+//! window. A late sample of a window still within the view's retention goes
+//! into a correction state of that window, sent at the next timer tick (or
+//! shutdown) as the window's own state is; ASAPQuery-backend merges it into
+//! the committed window.
 //!
 //! Per view (registration attribute `view`, its output metric) it reports
 //! the counters of metric set `processor.collector_views`: samples folded
-//! into the view's windows, samples dropped late (their window had closed)
-//! and rejected (a value the sketch refuses), and states emitted.
+//! into the view's windows or corrections, samples dropped late beyond the
+//! view's retention and rejected (a value the sketch refuses), and window
+//! and correction states emitted.
 //!
 //! ```yaml
 //! collector_views:
@@ -83,19 +87,24 @@ struct ViewAttributes {
 )]
 #[derive(Debug, Default, Clone)]
 struct ViewMetrics {
-    /// Samples taken into the view's open windows.
+    /// Samples taken into the view's open windows, or, late, into a
+    /// correction of their window.
     #[metric(name = "samples.folded", unit = "{sample}")]
     samples_folded: Counter<u64>,
-    /// Samples dropped because their window had closed.
-    #[metric(name = "samples.late", unit = "{sample}")]
-    samples_late: Counter<u64>,
+    /// Late samples dropped because their window is beyond the view's
+    /// retention.
+    #[metric(name = "samples.beyond_retention", unit = "{sample}")]
+    samples_beyond_retention: Counter<u64>,
     /// Samples dropped because a sketch of the view's run group refuses the
     /// value (NaN, ±Inf, a DDSketch magnitude outside its range).
     #[metric(name = "samples.rejected", unit = "{sample}")]
     samples_rejected: Counter<u64>,
-    /// States sent downstream.
+    /// Window states sent downstream at their window's close.
     #[metric(name = "states.emitted", unit = "{state}")]
     states_emitted: Counter<u64>,
+    /// Correction states (a closed window's late samples) sent downstream.
+    #[metric(name = "states.correction", unit = "{state}")]
+    states_correction: Counter<u64>,
 }
 
 struct CollectorViews {
@@ -110,9 +119,9 @@ struct CollectorViews {
 }
 
 impl CollectorViews {
-    /// Sends the closed windows' states downstream as one message. A lost
-    /// window, or states that do not encode, are logged and dropped, as
-    /// `asap_sketches` drops a window it cannot encode.
+    /// Sends the closed windows' and corrections' states downstream as one
+    /// message. A lost window, or states that do not encode, are logged and
+    /// dropped, as `asap_sketches` drops a window it cannot encode.
     async fn emit(
         &mut self,
         closed: Closed,
@@ -123,16 +132,23 @@ impl CollectorViews {
                 .info(&format!("collector_views: dropping window: {failure}"))
                 .await;
         }
-        if closed.states.is_empty() {
+        let windows = closed.states.len();
+        let mut states = closed.states;
+        states.extend(closed.corrections);
+        if states.is_empty() {
             return Ok(());
         }
-        match encode_envelopes_to_pdata(&closed.states) {
+        match encode_envelopes_to_pdata(&states) {
             Ok(pdata) => {
                 effects.send_message_with_source_node(pdata).await?;
-                for state in &closed.states {
+                for (n, state) in states.iter().enumerate() {
                     let view = state.view.as_ref().map(|v| v.node_id);
                     if let Some(i) = self.node_ids.iter().position(|&id| Some(id) == view) {
-                        self.metrics[i].states_emitted.inc();
+                        if n < windows {
+                            self.metrics[i].states_emitted.inc();
+                        } else {
+                            self.metrics[i].states_correction.inc();
+                        }
                     }
                 }
             }
@@ -188,7 +204,9 @@ impl local::Processor<OtapPdata> for CollectorViews {
                     self.metrics.iter_mut().zip(counts).zip(&mut self.reported)
                 {
                     metrics.samples_folded.add(now.folded - last.folded);
-                    metrics.samples_late.add(now.late - last.late);
+                    metrics
+                        .samples_beyond_retention
+                        .add(now.beyond_retention - last.beyond_retention);
                     metrics.samples_rejected.add(now.rejected - last.rejected);
                     *last = *now;
                     _ = metrics_reporter.report(metrics);
@@ -347,9 +365,12 @@ pub(crate) mod tests {
     }
 
     /// Three series in the window ending at T, and a NaN; then a sample of
-    /// the next window, which closes it (three states), and a late sample of
-    /// it. The counters report 7 folded, 1 late, 1 rejected and 3 states for
-    /// q01's view.
+    /// the next window, which closes it (three states), a late sample of it
+    /// (within q01's 60 s retention) and one of the window ending 70 s
+    /// before T (beyond it). The timer tick closes the next window and the
+    /// late sample's correction (one message, two states). The counters
+    /// report 8 folded, 1 beyond retention, 1 rejected, 4 window states and
+    /// 1 correction for q01's view.
     #[test]
     fn reports_per_view_counters() {
         let runtime = TestRuntime::new();
@@ -379,9 +400,18 @@ pub(crate) mod tests {
                     .chain([(0, T_MS - 2_000, f64::NAN)])
                     .collect::<Vec<_>>();
                 ctx.process(Message::PData(message(&window))).await.unwrap();
-                let next = [(0, T_MS + 1_000, 3.0), (1, T_MS - 500, 4.0)];
+                let next = [
+                    (0, T_MS + 1_000, 3.0),
+                    (1, T_MS - 500, 4.0),
+                    (2, T_MS - 70_000, 5.0),
+                ];
                 ctx.process(Message::PData(message(&next))).await.unwrap();
                 assert_eq!(ctx.drain_pdata().await.len(), 1, "the closed window");
+                // The wall clock is long past T: every window closes.
+                ctx.process(Message::Control(NodeControlMsg::TimerTick {}))
+                    .await
+                    .unwrap();
+                assert_eq!(ctx.drain_pdata().await.len(), 1, "window and correction");
                 ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
                     metrics_reporter: reporter,
                 }))
@@ -394,10 +424,11 @@ pub(crate) mod tests {
             });
         let view = "data.asap_view.1".to_string();
         let expected: BTreeMap<_, _> = [
-            ("samples.folded", 7),
-            ("samples.late", 1),
+            ("samples.folded", 8),
+            ("samples.beyond_retention", 1),
             ("samples.rejected", 1),
-            ("states.emitted", 3),
+            ("states.emitted", 4),
+            ("states.correction", 1),
         ]
         .into_iter()
         .map(|(name, value)| ((view.clone(), name.to_string()), value))
