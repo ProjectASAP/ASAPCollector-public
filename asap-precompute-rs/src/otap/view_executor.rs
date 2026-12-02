@@ -158,8 +158,9 @@ pub struct Closed {
 
 /// One source metric: its series and the run groups reading it.
 struct SourceMetric {
-    /// Series key (`write_series_key` of resource, then point attributes)
-    /// to series id.
+    /// Series key (`write_series_key` of resource, then point attributes:
+    /// Prometheus' label-set text, so values holding `;`, `=` or quotes
+    /// never merge two series) to series id.
     ids: HashMap<String, u32, ahash::RandomState>,
     /// [`ScalarPoint::identity`] to series id: each attribute order a
     /// series' points arrived in.
@@ -2036,20 +2037,25 @@ mod tests {
 
     /// Attribute sets that differ only in how their bytes split into keys,
     /// values and sections are distinct series, though every identity
-    /// hashes alike here. (Values holding `;` or `=` are left out: the
-    /// series key itself does not tell `a=b;c=d` from `a="b;c=d"`.)
+    /// hashes alike here; values holding the key's own separators and
+    /// quotes too.
     #[test]
     fn different_attributes_never_share_a_series() {
         let views = super::super::planner_views::parse(Q01).unwrap();
         let mut executor = ViewExecutor::new(&views).unwrap();
         let none: Attributes<'_> = &[];
-        let sets: [(Attributes<'_>, Attributes<'_>); 6] = [
+        let sets: [(Attributes<'_>, Attributes<'_>); 11] = [
             (none, &[("ab", "c")]),
             (none, &[("a", "bc")]),
             (none, &[("a", "b"), ("c", "d")]),
             (&[("a", "b")], none),
             (&[("a", "b")], &[("a", "b")]),
             (none, &[("a", "b")]),
+            (none, &[("a", "b;c=d")]),
+            (none, &[("a", "b;c=d;")]),
+            (none, &[("a", "b"), ("c", "d;")]),
+            (none, &[("a", r#"b", c="d"#)]),
+            (none, &[("a", "b\\"), ("c", "d")]),
         ];
         let points: Vec<_> = sets
             .iter()

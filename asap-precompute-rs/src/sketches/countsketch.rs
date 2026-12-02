@@ -111,13 +111,12 @@ impl SketchObserver for CountSketchObserver {
             w.update(&obs.value.bytes, obs.value.float.round() as i64);
             return Ok(());
         }
-        let attr_key = crate::matchers::attributes_key(&obs.labels, &[]);
-        let key = if attr_key.is_empty() {
-            &self.default_key
+        if obs.labels.is_empty() {
+            w.update(self.default_key.as_bytes(), 1);
         } else {
-            &attr_key
-        };
-        w.update(key.as_bytes(), 1);
+            let key = crate::matchers::attributes_key(&obs.labels, &[]);
+            w.update(key.as_bytes(), 1);
+        }
         Ok(())
     }
 }
@@ -180,7 +179,7 @@ mod tests {
             observer.observe(&mut sketch, &obs).expect("observe");
         }
         let attr_key = attributes_key(&labels, &[]);
-        assert_eq!(attr_key, "path=/api;");
+        assert_eq!(attr_key, r#"{path="/api"}"#);
         let counted = sketch.estimate_count(attr_key.as_bytes());
         assert!(counted >= (n as f64) * 0.5, "counted={counted}");
         assert!(sketch.estimate_count(b"events_per_path").abs() < counted);

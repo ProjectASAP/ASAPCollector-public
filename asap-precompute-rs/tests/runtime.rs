@@ -72,7 +72,8 @@ fn make_factory() -> Box<dyn Fn() -> Box<dyn Sketch> + Send + Sync> {
 //
 // Hardcoded golden values pin the series-key output.
 //
-// Format: "<aggID>|<resourceAttrs>|<dpAttrs>".
+// Format: "<aggID>|<resourceAttrs>|<dpAttrs>", each label set as
+// Prometheus' `Labels.String()` writes it.
 
 #[test]
 fn series_key_no_aggregate_by_full_set() {
@@ -90,7 +91,7 @@ fn series_key_no_aggregate_by_full_set() {
     let got = series_key(42, &res, &dp, &[]);
     assert_eq!(
         got,
-        "42|host.name=node-1;service.name=web;|http.method=GET;http.status=200;"
+        r#"42|{"host.name"="node-1", "service.name"="web"}|{"http.method"="GET", "http.status"="200"}"#
     );
 }
 
@@ -115,7 +116,7 @@ fn series_key_with_aggregate_by_filters_keys() {
     );
     assert_eq!(
         got,
-        "7|region=us-east;service.name=api;|http.method=POST;http.status=500;"
+        r#"7|{region="us-east", "service.name"="api"}|{"http.method"="POST", "http.status"="500"}"#
     );
 }
 
@@ -130,7 +131,7 @@ fn series_key_aggregate_by_with_missing_keys_skipped() {
         &dp,
         &["a".to_string(), "b".to_string(), "c".to_string()],
     );
-    assert_eq!(got, "1|service.name=ingest;|a=1;c=3;");
+    assert_eq!(got, r#"1|{"service.name"="ingest"}|{a="1", c="3"}"#);
 }
 
 #[test]
@@ -138,7 +139,7 @@ fn series_key_empty_dp_attrs() {
     // Fixture 4.
     let res = vec![KeyValue::new("deployment.environment", "prod")];
     let got = series_key(99, &res, &[], &[]);
-    assert_eq!(got, "99|deployment.environment=prod;|");
+    assert_eq!(got, r#"99|{"deployment.environment"="prod"}|{}"#);
 }
 
 #[test]
@@ -146,7 +147,7 @@ fn series_key_empty_resource_attrs() {
     // Fixture 5.
     let dp = vec![KeyValue::new("x", "1"), KeyValue::new("y", "2")];
     let got = series_key(3, &[], &dp, &[]);
-    assert_eq!(got, "3||x=1;y=2;");
+    assert_eq!(got, r#"3|{}|{x="1", y="2"}"#);
 }
 
 #[test]
@@ -159,7 +160,7 @@ fn attributes_key_sorts_by_key() {
         KeyValue::new("m", "3"),
     ];
     let got = attributes_key(&labels, &[]);
-    assert_eq!(got, "a=2;m=3;z=1;");
+    assert_eq!(got, r#"{a="2", m="3", z="1"}"#);
 }
 
 // ----------------------------------------------------------------
